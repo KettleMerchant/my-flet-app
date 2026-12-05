@@ -1,5 +1,7 @@
 import os
 import time
+import threading
+import urllib.request
 import flet as ft
 from supabase import create_client, Client
 
@@ -18,6 +20,44 @@ BUCKET_NAME = "uploads"
 supabase: Client | None = None
 if SUPABASE_URL and SUPABASE_KEY:
     supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+# --- Keep-alive (prevents Render free tier from sleeping) -------------------
+# Render spins down free web services after ~15 minutes without inbound
+# traffic. This background thread pings the app's own public URL every
+# KEEP_ALIVE_INTERVAL seconds (default 600 = 10 min), so there is always
+# "visitor" traffic and the service never goes idle.
+# Render sets RENDER_EXTERNAL_URL automatically; KEEP_ALIVE_URL overrides it.
+KEEP_ALIVE_URL = os.environ.get("KEEP_ALIVE_URL") or os.environ.get(
+    "RENDER_EXTERNAL_URL", ""
+)
+KEEP_ALIVE_INTERVAL = int(os.environ.get("KEEP_ALIVE_INTERVAL", 600))
+
+
+def _keep_alive_loop(url: str, interval: int):
+    while True:
+        time.sleep(interval)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "keep-alive"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                print(f"[keep-alive] pinged {url} -> {resp.status}", flush=True)
+        except Exception as ex:
+            print(f"[keep-alive] ping to {url} failed: {ex}", flush=True)
+
+
+def start_keep_alive():
+    if not KEEP_ALIVE_URL:
+        print("[keep-alive] disabled (no RENDER_EXTERNAL_URL / KEEP_ALIVE_URL)")
+        return
+    threading.Thread(
+        target=_keep_alive_loop,
+        args=(KEEP_ALIVE_URL, KEEP_ALIVE_INTERVAL),
+        daemon=True,
+        name="keep-alive",
+    ).start()
+    print(
+        f"[keep-alive] pinging {KEEP_ALIVE_URL} every {KEEP_ALIVE_INTERVAL}s",
+        flush=True,
+    )
 
 
 def main(page: ft.Page):
@@ -159,6 +199,7 @@ def main(page: ft.Page):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8550))
+    start_keep_alive()
     ft.run(
         main,
         view=ft.AppView.WEB_BROWSER,
