@@ -1,4 +1,6 @@
+import mimetypes
 import os
+import re
 import time
 import threading
 import urllib.request
@@ -86,6 +88,18 @@ def main(page: ft.Page):
     )
 
     def on_upload_progress(e: ft.FilePickerUploadEvent):
+        if e.error:
+            upload_status.value = f"Upload failed: {e.error}"
+            upload_status.color = ft.Colors.RED
+            page.update()
+            return
+
+        if e.progress is not None and 0.0 < e.progress < 1.0:
+            upload_status.value = f"Uploading {e.file_name}... {int(e.progress * 100)}%"
+            upload_status.color = None
+            page.update()
+            return
+
         if e.progress == 1.0:
             local_path = os.path.join(TEMP_UPLOAD_FOLDER, e.file_name)
 
@@ -99,14 +113,16 @@ def main(page: ft.Page):
                 upload_status.value = "Syncing to permanent cloud storage..."
                 page.update()
 
-                # Create a unique filename so files never overwrite each other
-                unique_name = f"{int(time.time())}_{e.file_name}"
+                # Sanitize filename for Supabase keys (Android photos often contain spaces/parens)
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", e.file_name) or "image.jpg"
+                unique_name = f"{int(time.time())}_{safe_name}"
+                content_type = mimetypes.guess_type(e.file_name)[0] or "image/jpeg"
 
                 with open(local_path, "rb") as f:
                     supabase.storage.from_(BUCKET_NAME).upload(
                         path=unique_name,
                         file=f,
-                        file_options={"content-type": "image/jpeg"},
+                        file_options={"content-type": content_type},
                     )
 
                 # Get permanent public URL from Supabase
@@ -128,25 +144,63 @@ def main(page: ft.Page):
 
             page.update()
 
-    file_picker = ft.FilePicker(on_upload=on_upload_progress)
-
-    async def pick_and_upload(e):
-        files = await file_picker.pick_files(
-            allow_multiple=False,
-            file_type=ft.FilePickerFileType.IMAGE,
-        )
+    async def start_selected_upload(files: list[ft.FilePickerFile]):
         if not files:
             upload_status.value = "Upload cancelled."
+            upload_status.color = None
             page.update()
             return
 
         selected_file = files[0]
         upload_status.value = f"Uploading {selected_file.name}..."
+        upload_status.color = None
         page.update()
 
-        upload_url = page.get_upload_url(selected_file.name, expires=60)
+        upload_url = page.get_upload_url(selected_file.name, expires=300)
         await file_picker.upload(
-            [ft.FilePickerUploadFile(name=selected_file.name, upload_url=upload_url)]
+            [
+                ft.FilePickerUploadFile(
+                    id=selected_file.id,
+                    name=selected_file.name,
+                    upload_url=upload_url,
+                )
+            ]
+        )
+
+    async def on_files_picked(e: ft.FilePickerResultEvent):
+        await start_selected_upload(e.files)
+
+    file_picker = ft.FilePicker(
+        on_result=on_files_picked,
+        on_upload=on_upload_progress,
+    )
+    if file_picker not in page.services:
+        page.services.append(file_picker)
+
+    async def pick_and_upload(e):
+        files = await file_picker.pick_files(
+            allow_multiple=False,
+            file_type=ft.FilePickerFileType.IMAGE,
+            cancel_upload_on_window_blur=False,
+        )
+        await start_selected_upload(files)
+
+    if hasattr(ft, "PickFiles"):
+        upload_button = ft.Button(
+            content="Pick & Upload Image",
+            icon=ft.Icons.UPLOAD_FILE,
+            action=ft.PickFiles(
+                file_picker,
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.IMAGE,
+                cancel_upload_on_window_blur=False,
+            ),
+        )
+    else:
+        upload_button = ft.Button(
+            content="Pick & Upload Image",
+            icon=ft.Icons.UPLOAD_FILE,
+            on_click=pick_and_upload,
         )
 
     # 2. Live Text Sync
@@ -177,11 +231,7 @@ def main(page: ft.Page):
         status_badge,
         ft.Divider(height=20),
         ft.Text("1. Permanent Image Upload", size=16, weight=ft.FontWeight.W_600),
-        ft.Button(
-            content="Pick & Upload Image",
-            icon=ft.Icons.UPLOAD_FILE,
-            on_click=pick_and_upload,
-        ),
+        upload_button,
         upload_status,
         image_preview,
         ft.Divider(height=20),
