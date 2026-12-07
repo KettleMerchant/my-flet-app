@@ -2,22 +2,26 @@
 Component Locator - Cloud Feed App built with Flet 1.x + Supabase Storage.
 
 Features:
-- Dark-themed Component Locator feed (search, create post, photo upload, likes,
-  comments, map/location details, post options, and profile stats).
+- Individual Gmail Accounts: Dedicated "Sign In" and "Create Account" tabs,
+  unique per-user profiles, per-account liked posts, author mini-profiles on
+  every post card, Switch Account / Sign Out, and persistent sessions.
+- Smart Auto-Crop Profile Pictures (Pillow): Automatically fixes phone camera
+  EXIF rotation and center-crops any portrait/landscape photo into a crisp
+  256x256 1:1 square avatar.
+- Fixed Flet 1.1.4 FilePicker service registration + Android APK v1.3 native
+  Gallery/Photo Picker integration.
+- Smooth Loading Indicators (`ft.ProgressRing`) on Gmail Sign-In, Account
+  Creation, Post Publishing, Profile Saving, and Photo Uploading/Cropping.
 - Same-origin media cache (`TEMP_UPLOAD_FOLDER` + Supabase Storage backup) so
   every post image, pasted external URL, and profile picture renders reliably
-  under Flet Web's `Cross-Origin-Embedder-Policy: require-corp` policy.
-- Gmail Account Connections: supports both Google OAuth 2.0 (`GoogleOAuthProvider`
-  when `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` are configured) and direct
-  Gmail account sign-in/registration backed by Supabase Storage + client session
-  persistence (`ft.SharedPreferences`).
-- Custom & Gmail Profile Pictures across the header, profile sheet, post cards,
-  and comments.
+  under `Cross-Origin-Embedder-Policy: require-corp`.
 - Render free-tier keep-alive background self-ping every 10 minutes.
 """
 
+import asyncio
 import hashlib
 import hmac
+import io
 import json
 import mimetypes
 import os
@@ -30,6 +34,12 @@ import urllib.parse
 import urllib.request
 import uuid
 import flet as ft
+
+try:
+    from PIL import Image as PilImage, ImageOps as PilImageOps
+except ImportError:
+    PilImage = None  # type: ignore
+    PilImageOps = None  # type: ignore
 
 try:
     from flet.auth.providers import GoogleOAuthProvider
@@ -47,9 +57,19 @@ SECRET_KEY = os.environ.setdefault("FLET_SECRET_KEY", "test-tunnel-secret-key-20
 # ---------- Paths & Cloud Storage ----------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMP_UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
+ASSETS_SRC_FOLDER = os.path.join(BASE_DIR, "assets")
 os.makedirs(TEMP_UPLOAD_FOLDER, exist_ok=True)
 LOCAL_POSTS_FILE = os.path.join(BASE_DIR, "posts_data.json")
 LOCAL_ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts_data.json")
+
+# Expose bundled latest Android APK via same-origin static folder if present
+BUNDLED_APK_SRC = os.path.join(ASSETS_SRC_FOLDER, "component-locator.apk")
+BUNDLED_APK_DST = os.path.join(TEMP_UPLOAD_FOLDER, "component-locator.apk")
+if os.path.exists(BUNDLED_APK_SRC):
+    try:
+        shutil.copyfile(BUNDLED_APK_SRC, BUNDLED_APK_DST)
+    except OSError:
+        pass
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
@@ -59,7 +79,6 @@ REMOTE_SNAPSHOT_DIR = "_feed_snapshots"
 REMOTE_ACCOUNTS_OBJECT = "_user_accounts.json"
 REMOTE_ACCOUNTS_SNAPSHOT_DIR = "_account_snapshots"
 
-# Optional Google OAuth 2.0 credentials (from Google Cloud Console)
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
 PUBLIC_APP_URL = (
@@ -133,6 +152,81 @@ _STORE_LOCK = threading.Lock()
 _MEDIA_LOCK = threading.Lock()
 
 
+def _attach_service(page: ft.Page, svc) -> None:
+    """
+    Safely attach a Flet Service across Flet 1.1.2 - 1.1.4+.
+    In Flet 1.1.4+, Service._auto_register=True already registers the service in
+    `page._services`; appending it to `page.services` as well would duplicate its
+    control ID in two registries and break `ft.PickFiles` ClientActions!
+    """
+    if getattr(svc, "_auto_register", False) and hasattr(page, "_services"):
+        return
+    if svc not in page.services:
+        page.services.append(svc)
+
+
+# ---------- Auto-Crop & Image Processing (Pillow) ----------
+def auto_crop_avatar_bytes(raw_bytes: bytes, size: int = 256) -> tuple[bytes, str]:
+    """
+    Auto-orient (EXIF) and smart center-crop any uploaded profile picture into a
+    crisp 1:1 square (256x256, slightly upper-center biased so faces fit cleanly).
+    """
+    if not PilImage or not PilImageOps or not raw_bytes:
+        return raw_bytes, "avatar.jpg"
+    try:
+        with PilImage.open(io.BytesIO(raw_bytes)) as im:
+            im = PilImageOps.exif_transpose(im)
+            if im.mode in ("RGBA", "LA") or (
+                im.mode == "P" and "transparency" in im.info
+            ):
+                rgba = im.convert("RGBA")
+                bg = PilImage.new("RGBA", rgba.size, (26, 30, 39, 255))
+                bg.alpha_composite(rgba)
+                im = bg.convert("RGB")
+            else:
+                im = im.convert("RGB")
+
+            cropped = PilImageOps.fit(
+                im,
+                (size, size),
+                method=PilImage.Resampling.LANCZOS,
+                centering=(0.5, 0.42),
+            )
+            out = io.BytesIO()
+            cropped.save(out, format="JPEG", quality=90, optimize=True)
+            return out.getvalue(), "avatar_cropped.jpg"
+    except Exception as ex:
+        print(f"[media] avatar auto-crop fallback: {ex}", flush=True)
+        return raw_bytes, "avatar.jpg"
+
+
+def normalize_post_image_bytes(
+    raw_bytes: bytes, original_name: str = "photo.jpg"
+) -> tuple[bytes, str]:
+    """Auto-fix EXIF phone rotation and cap huge 12MP photos to 1280px max edge."""
+    if not PilImage or not PilImageOps or not raw_bytes:
+        return raw_bytes, original_name
+    if original_name.lower().endswith((".svg", ".gif")):
+        return raw_bytes, original_name
+    try:
+        with PilImage.open(io.BytesIO(raw_bytes)) as im:
+            im = PilImageOps.exif_transpose(im)
+            if max(im.size) > 1280:
+                im.thumbnail((1280, 1280), PilImage.Resampling.LANCZOS)
+            if im.mode in ("RGBA", "LA", "P"):
+                out = io.BytesIO()
+                im.save(out, format="PNG", optimize=True)
+                base = os.path.splitext(original_name)[0] or "photo"
+                return out.getvalue(), f"{base}.png"
+            im = im.convert("RGB")
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=86, optimize=True)
+            base = os.path.splitext(original_name)[0] or "photo"
+            return out.getvalue(), f"{base}.jpg"
+    except Exception:
+        return raw_bytes, original_name
+
+
 # ---------- Same-Origin Media Engine (fixes COEP / cross-origin image blocks) ----------
 def _guess_ext(filename_or_url: str, content_type: str = "") -> str:
     clean_path = urllib.parse.urlparse(filename_or_url).path
@@ -152,7 +246,9 @@ def _guess_ext(filename_or_url: str, content_type: str = "") -> str:
     return mapping.get(ct, ".jpg")
 
 
-def _upload_media_to_supabase_async(local_path: str, storage_key: str, content_type: str):
+def _upload_media_to_supabase_async(
+    local_path: str, storage_key: str, content_type: str
+):
     if not supabase or not os.path.exists(local_path):
         return
 
@@ -173,31 +269,48 @@ def _upload_media_to_supabase_async(local_path: str, storage_key: str, content_t
                         file_options={"content-type": content_type},
                     )
             except Exception as ex:
-                print(f"[media] supabase backup warning for {storage_key}: {ex}", flush=True)
+                print(
+                    f"[media] supabase backup warning for {storage_key}: {ex}",
+                    flush=True,
+                )
 
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def store_image_bytes(raw_bytes: bytes, original_name: str = "photo.jpg") -> str:
-    """Save image bytes locally for same-origin serving and back up to Supabase."""
-    content_type = mimetypes.guess_type(original_name)[0] or "image/jpeg"
-    ext = _guess_ext(original_name, content_type)
-    digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
-    storage_key = f"media_{int(time.time())}_{digest}{ext}"
+def store_image_bytes(
+    raw_bytes: bytes,
+    original_name: str = "photo.jpg",
+    is_avatar: bool = False,
+) -> tuple[str, bytes]:
+    """
+    Process (auto-crop if avatar, auto-orient if post), save locally for
+    same-origin serving, back up to Supabase Storage, and return `(url, bytes)`.
+    """
+    if is_avatar:
+        processed_bytes, final_name = auto_crop_avatar_bytes(raw_bytes)
+    else:
+        processed_bytes, final_name = normalize_post_image_bytes(
+            raw_bytes, original_name
+        )
+
+    content_type = mimetypes.guess_type(final_name)[0] or "image/jpeg"
+    ext = _guess_ext(final_name, content_type)
+    digest = hashlib.sha256(processed_bytes).hexdigest()[:12]
+    prefix = "pfp" if is_avatar else "media"
+    storage_key = f"{prefix}_{int(time.time())}_{digest}{ext}"
     local_path = os.path.join(TEMP_UPLOAD_FOLDER, storage_key)
     with open(local_path, "wb") as f:
-        f.write(raw_bytes)
+        f.write(processed_bytes)
     _upload_media_to_supabase_async(local_path, storage_key, content_type)
-    return f"/{storage_key}"
+    return f"/{storage_key}", processed_bytes
 
 
-def cache_external_image(url: str) -> str | None:
+def cache_external_image(url: str, is_avatar: bool = False) -> str | None:
     """Download an external image URL to TEMP_UPLOAD_FOLDER so COEP never blocks it."""
     url = (url or "").strip()
     if not url:
         return None
 
-    # Check if this is already one of our own Supabase Storage URLs
     supa_marker = f"/storage/v1/object/public/{BUCKET_NAME}/"
     if supa_marker in url:
         raw_key = urllib.parse.unquote(url.split(supa_marker, 1)[1].split("?", 1)[0])
@@ -215,10 +328,11 @@ def cache_external_image(url: str) -> str | None:
             except Exception:
                 pass
 
+    prefix = "extpfp" if is_avatar else "ext"
     url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
     with _MEDIA_LOCK:
         for existing in os.listdir(TEMP_UPLOAD_FOLDER):
-            if existing.startswith(f"ext_{url_hash}."):
+            if existing.startswith(f"{prefix}_{url_hash}."):
                 full_existing = os.path.join(TEMP_UPLOAD_FOLDER, existing)
                 if os.path.getsize(full_existing) > 0:
                     return f"/{existing}"
@@ -234,15 +348,20 @@ def cache_external_image(url: str) -> str | None:
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             },
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             ctype = resp.headers.get("Content-Type", "")
             if "text/html" in ctype.lower():
                 return None
             data = resp.read(10 * 1024 * 1024)
             if not data:
                 return None
-            ext = _guess_ext(url, ctype)
-            filename = f"ext_{url_hash}{ext}"
+            if is_avatar:
+                data, _ = auto_crop_avatar_bytes(data)
+                ctype = "image/jpeg"
+                ext = ".jpg"
+            else:
+                ext = _guess_ext(url, ctype)
+            filename = f"{prefix}_{url_hash}{ext}"
             local_path = os.path.join(TEMP_UPLOAD_FOLDER, filename)
             with open(local_path, "wb") as f:
                 f.write(data)
@@ -255,12 +374,7 @@ def cache_external_image(url: str) -> str | None:
         return None
 
 
-def resolve_media_src(src: str | None) -> str | None:
-    """
-    Resolve any stored image reference (same-origin `/media_...`, Supabase key,
-    Supabase public URL, or external `https://...` URL) into a local same-origin
-    asset path served from `TEMP_UPLOAD_FOLDER`.
-    """
+def resolve_media_src(src: str | None, is_avatar: bool = False) -> str | None:
     if not src or not isinstance(src, str):
         return None
     s = src.strip()
@@ -268,8 +382,7 @@ def resolve_media_src(src: str | None) -> str | None:
         return None
 
     if s.startswith("http://") or s.startswith("https://"):
-        cached = cache_external_image(s)
-        return cached
+        return cache_external_image(s, is_avatar=is_avatar)
 
     key = os.path.basename(s.lstrip("/"))
     if not key:
@@ -278,7 +391,6 @@ def resolve_media_src(src: str | None) -> str | None:
     if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
         return f"/{key}"
 
-    # Restore from Supabase Storage if server restarted and local disk cleared
     if supabase:
         try:
             data = supabase.storage.from_(BUCKET_NAME).download(key)
@@ -293,13 +405,12 @@ def resolve_media_src(src: str | None) -> str | None:
 
 
 def fetch_gravatar_avatar(email: str) -> str | None:
-    """Try fetching a real Gravatar profile image for a Gmail address (404 if none)."""
     clean = (email or "").strip().lower()
     if not clean:
         return None
     md5_hex = hashlib.md5(clean.encode("utf-8")).hexdigest()
-    grav_url = f"https://www.gravatar.com/avatar/{md5_hex}?s=200&d=404"
-    return cache_external_image(grav_url)
+    grav_url = f"https://www.gravatar.com/avatar/{md5_hex}?s=256&d=404"
+    return cache_external_image(grav_url, is_avatar=True)
 
 
 # ---------- Account & Session Security Helpers ----------
@@ -336,7 +447,7 @@ def _is_valid_gmail(email: str) -> bool:
     return bool(re.match(r"^[a-z0-9._%+-]+@(gmail\.com|googlemail\.com)$", e))
 
 
-# ---------- Persistence (Posts & Gmail Accounts) ----------
+# ---------- Persistence (Posts & Individual Gmail Accounts) ----------
 def _download_json_from_supabase(primary_obj: str, snap_dir: str):
     loaded = None
     if not supabase:
@@ -443,7 +554,7 @@ def _normalize_posts(raw_list) -> list[dict]:
         else:
             item["image_src"] = None
         if item.get("author_avatar"):
-            resolved_av = resolve_media_src(item["author_avatar"])
+            resolved_av = resolve_media_src(item["author_avatar"], is_avatar=True)
             if resolved_av:
                 item["author_avatar"] = resolved_av
         item.setdefault("description", "")
@@ -454,7 +565,9 @@ def _normalize_posts(raw_list) -> list[dict]:
         item.setdefault("comment_list", [])
         for c in item["comment_list"]:
             if isinstance(c, dict) and c.get("avatar"):
-                c["avatar"] = resolve_media_src(c["avatar"]) or c["avatar"]
+                c["avatar"] = (
+                    resolve_media_src(c["avatar"], is_avatar=True) or c["avatar"]
+                )
         item["comments"] = len(item["comment_list"])
         cleaned.append(item)
     return cleaned
@@ -463,7 +576,6 @@ def _normalize_posts(raw_list) -> list[dict]:
 def load_initial_state():
     global POSTS, ACCOUNTS
 
-    # 1. Accounts
     acc_loaded = _download_json_from_supabase(
         REMOTE_ACCOUNTS_OBJECT, REMOTE_ACCOUNTS_SNAPSHOT_DIR
     )
@@ -474,20 +586,20 @@ def load_initial_state():
         except Exception:
             acc_loaded = None
     raw_accounts = (
-        acc_loaded.get("accounts", {})
-        if isinstance(acc_loaded, dict)
-        else {}
+        acc_loaded.get("accounts", {}) if isinstance(acc_loaded, dict) else {}
     )
     if isinstance(raw_accounts, dict):
         for email_key, info in raw_accounts.items():
             if isinstance(info, dict):
+                info.setdefault("user_id", uuid.uuid4().hex[:10])
+                info.setdefault("liked_ids", [])
                 if info.get("avatar_src"):
                     info["avatar_src"] = (
-                        resolve_media_src(info["avatar_src"]) or info["avatar_src"]
+                        resolve_media_src(info["avatar_src"], is_avatar=True)
+                        or info["avatar_src"]
                     )
                 ACCOUNTS[email_key.lower()] = info
 
-    # 2. Posts
     posts_loaded = _download_json_from_supabase(
         REMOTE_POSTS_OBJECT, REMOTE_SNAPSHOT_DIR
     )
@@ -564,10 +676,10 @@ def lookup_author_avatar(post_or_comment: dict) -> str | None:
     if email and email in ACCOUNTS:
         av = ACCOUNTS[email].get("avatar_src")
         if av:
-            return resolve_media_src(av)
+            return resolve_media_src(av, is_avatar=True)
     direct = post_or_comment.get("author_avatar") or post_or_comment.get("avatar")
     if direct:
-        return resolve_media_src(direct)
+        return resolve_media_src(direct, is_avatar=True)
     uname = (
         post_or_comment.get("username") or post_or_comment.get("author") or ""
     ).strip().lower()
@@ -576,7 +688,7 @@ def lookup_author_avatar(post_or_comment: dict) -> str | None:
             if (acc.get("username") or "").strip().lower() == uname and acc.get(
                 "avatar_src"
             ):
-                return resolve_media_src(acc["avatar_src"])
+                return resolve_media_src(acc["avatar_src"], is_avatar=True)
     return None
 
 
@@ -599,33 +711,38 @@ def avatar(
     border_color: str = ACCENT,
 ):
     fit_cover = ft.BoxFit.COVER if hasattr(ft, "BoxFit") else "cover"
-    resolved = resolve_media_src(image_src) if isinstance(image_src, str) else image_src
+    resolved = (
+        resolve_media_src(image_src, is_avatar=True)
+        if isinstance(image_src, str)
+        else image_src
+    )
 
-    inner = None
+    inner_size = max(12, size - 4)
     if resolved:
         inner = ft.Image(
             src=resolved,
-            width=size,
-            height=size,
+            width=inner_size,
+            height=inner_size,
             fit=fit_cover,
+            border_radius=inner_size // 2,
             gapless_playback=True,
             error_content=ft.Icon(
                 icon or ft.Icons.PERSON_OUTLINE, color=ACCENT, size=max(16, size // 2)
             ),
         )
-    elif name and name.strip() and name.strip().lower() != "you":
+    elif name and name.strip() and name.strip().lower() not in {"you", "guest"}:
         initial = name.strip()[0].upper()
         inner = ft.Text(
             initial,
             size=max(13, int(size * 0.42)),
             weight=ft.FontWeight.W_700,
-            color=ACCENT,
+            color=border_color,
         )
     elif icon:
-        inner = ft.Icon(icon, color=ACCENT, size=max(18, int(size * 0.55)))
+        inner = ft.Icon(icon, color=border_color, size=max(18, int(size * 0.55)))
     else:
         inner = ft.Icon(
-            ft.Icons.PERSON_OUTLINE, color=ACCENT, size=max(18, int(size * 0.52))
+            ft.Icons.PERSON_OUTLINE, color=border_color, size=max(18, int(size * 0.52))
         )
 
     return ft.Container(
@@ -672,27 +789,84 @@ def field(
     )
 
 
-def pill_btn(label, on_click, bgcolor=ACCENT, text_color=ON_ACCENT, icon=None):
-    row_items = []
-    if icon:
-        row_items.append(ft.Icon(icon, color=text_color, size=18))
-    row_items.append(
-        ft.Text(label, size=15, weight=ft.FontWeight.W_700, color=text_color)
-    )
-    return ft.Container(
+def loading_pill_btn(
+    label: str,
+    on_click,
+    bgcolor: str = ACCENT,
+    text_color: str = ON_ACCENT,
+    icon=None,
+    loading_label: str = "Please wait...",
+):
+    """
+    A pill button with built-in loading spinner state (`set_loading(True/False)`).
+    Prevents double-clicks and immediately displays an animated `ProgressRing`
+    when signing into Gmail, creating an account, or publishing a post.
+    """
+    busy = {"active": False}
+
+    def _build_idle_row():
+        items: list[ft.Control] = []
+        if icon:
+            items.append(ft.Icon(icon, color=text_color, size=18))
+        items.append(
+            ft.Text(label, size=15, weight=ft.FontWeight.W_700, color=text_color)
+        )
+        return ft.Row(
+            items,
+            spacing=8,
+            alignment=ft.MainAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+    def _build_busy_row(custom_text: str | None = None):
+        return ft.Row(
+            [
+                ft.ProgressRing(
+                    width=18,
+                    height=18,
+                    stroke_width=2.4,
+                    color=text_color,
+                ),
+                ft.Text(
+                    custom_text or loading_label,
+                    size=14,
+                    weight=ft.FontWeight.W_600,
+                    color=text_color,
+                ),
+            ],
+            spacing=10,
+            alignment=ft.MainAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+    async def _wrapped_click(e):
+        if busy["active"]:
+            return
+        if asyncio.iscoroutinefunction(on_click):
+            await on_click(e)
+        elif on_click:
+            on_click(e)
+
+    btn = ft.Container(
         height=44,
         border_radius=22,
         bgcolor=bgcolor,
         alignment=CENTER,
         ink=True,
-        on_click=on_click,
-        content=ft.Row(
-            row_items,
-            spacing=8,
-            alignment=ft.MainAxisAlignment.CENTER,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        ),
+        on_click=_wrapped_click,
+        content=_build_idle_row(),
     )
+
+    def set_loading(is_loading: bool, text: str | None = None):
+        busy["active"] = is_loading
+        btn.opacity = 0.85 if is_loading else 1.0
+        btn.content = _build_busy_row(text) if is_loading else _build_idle_row()
+        try:
+            btn.update()
+        except Exception:
+            pass
+
+    return btn, set_loading
 
 
 # ---------- Header & Navigation ----------
@@ -703,7 +877,7 @@ def build_header(
     avatar_holder: ft.Container | None = None,
 ):
     search = field(
-        hint="Search components...",
+        hint="Search components or users...",
         ref=search_ref,
         prefix_icon=ft.Icons.SEARCH,
         border_radius=22,
@@ -761,7 +935,7 @@ def build_nav(
                 nav_icon(
                     ft.Icons.NOTIFICATIONS_NONE, "Notifications", on_notifications
                 ),
-                nav_icon(ft.Icons.PERSON_OUTLINE, "Profile", on_profile),
+                nav_icon(ft.Icons.PERSON_OUTLINE, "Account", on_profile),
             ],
             alignment=ft.MainAxisAlignment.SPACE_AROUND,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -777,12 +951,9 @@ def build_post(
     on_map=None,
     on_comments=None,
     on_more=None,
+    on_author_click=None,
 ):
     pid = post.setdefault("id", uuid.uuid4().hex)
-    is_liked = pid in liked_ids or bool(post.get("liked"))
-    if is_liked:
-        liked_ids.add(pid)
-
     author_pic = lookup_author_avatar(post)
     has_gmail = bool((post.get("author_email") or "").strip())
 
@@ -810,6 +981,8 @@ def build_post(
             )
         )
 
+    author_tap = (lambda e: on_author_click(post)) if on_author_click else None
+
     header = ft.Container(
         padding=pad(16, 0, 16, 0),
         content=ft.Row(
@@ -819,18 +992,24 @@ def build_post(
                     image_src=author_pic,
                     name=post.get("username"),
                     border_color=GMAIL_BLUE if has_gmail else ACCENT,
+                    on_click=author_tap,
                 ),
-                ft.Column(
-                    [
-                        ft.Row(
-                            name_row,
-                            spacing=6,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                        ft.Text(post["meta"], size=13, color=MUTED),
-                    ],
-                    spacing=2,
+                ft.Container(
                     expand=True,
+                    ink=bool(author_tap),
+                    border_radius=8,
+                    on_click=author_tap,
+                    content=ft.Column(
+                        [
+                            ft.Row(
+                                name_row,
+                                spacing=6,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            ft.Text(post["meta"], size=13, color=MUTED),
+                        ],
+                        spacing=2,
+                    ),
                 ),
                 ft.IconButton(
                     ft.Icons.MORE_HORIZ,
@@ -1021,7 +1200,7 @@ async def main(page: ft.Page):
 
     profile = {
         "email": "",
-        "username": "You",
+        "username": "Guest",
         "location": "Davao City",
         "bio": "Component hunter & builder",
         "avatar_src": None,
@@ -1030,47 +1209,51 @@ async def main(page: ft.Page):
     search_query = {"value": ""}
     search_ref = ft.Ref[ft.TextField]()
 
-    # Persistent browser/APK session storage
+    # Persistent browser/APK session storage (safely attached across Flet 1.1.2-1.1.4+)
     prefs = ft.SharedPreferences()
-    if prefs not in page.services:
-        page.services.append(prefs)
+    _attach_service(page, prefs)
 
-    # Header avatar slot & Gmail status bar that update live when signing in / changing photo
     header_avatar_slot = ft.Container()
-    gmail_bar_slot = ft.Container()
+    account_bar_slot = ft.Container()
+
+    def open_account_entry(e=None):
+        if profile["email"]:
+            open_profile_settings()
+        else:
+            open_auth_sheet(initial_mode="signin")
 
     def refresh_header_identity():
         is_connected = bool(profile["email"])
         header_avatar_slot.content = avatar(
             44,
             icon=ft.Icons.PERSON_OUTLINE,
-            on_click=open_profile,
+            on_click=open_account_entry,
             image_src=profile["avatar_src"],
             name=profile["username"],
             border_color=GMAIL_BLUE if is_connected else ACCENT,
         )
         if is_connected:
-            gmail_bar_slot.content = ft.Container(
+            account_bar_slot.content = ft.Container(
                 padding=pad(16, 0, 16, 8),
                 content=ft.Container(
                     bgcolor=SURFACE,
                     border_radius=12,
                     padding=pad(12, 7, 12, 7),
                     ink=True,
-                    on_click=open_profile,
+                    on_click=open_profile_settings,
                     content=ft.Row(
                         [
                             ft.Icon(
                                 ft.Icons.VERIFIED_ROUNDED, color=GMAIL_BLUE, size=16
                             ),
                             ft.Text(
-                                f'Connected as {profile["email"]}',
+                                f'{profile["username"]} · {profile["email"]}',
                                 size=12,
                                 color=TEXT_BODY,
                                 expand=True,
                             ),
                             ft.Text(
-                                "Profile",
+                                "Account",
                                 size=12,
                                 weight=ft.FontWeight.W_600,
                                 color=ACCENT,
@@ -1082,28 +1265,46 @@ async def main(page: ft.Page):
                 ),
             )
         else:
-            gmail_bar_slot.content = ft.Container(
+            account_bar_slot.content = ft.Container(
                 padding=pad(16, 0, 16, 8),
                 content=ft.Container(
                     bgcolor=SURFACE,
                     border_radius=12,
                     padding=pad(12, 8, 12, 8),
-                    ink=True,
-                    on_click=open_profile,
                     content=ft.Row(
                         [
-                            ft.Icon(ft.Icons.MAIL_OUTLINE, color=GMAIL_BLUE, size=18),
+                            ft.Icon(ft.Icons.ACCOUNT_CIRCLE_OUTLINED, color=GMAIL_BLUE, size=18),
                             ft.Text(
-                                "Connect your Gmail account & profile photo",
+                                "Guest Mode",
                                 size=12,
-                                color=TEXT_BODY,
+                                color=MUTED,
                                 expand=True,
                             ),
-                            ft.Text(
-                                "Connect",
-                                size=12,
-                                weight=ft.FontWeight.W_700,
-                                color=GMAIL_BLUE,
+                            ft.Container(
+                                bgcolor=NAV_BORDER,
+                                border_radius=10,
+                                padding=pad(10, 5, 10, 5),
+                                ink=True,
+                                on_click=lambda e: open_auth_sheet("signin"),
+                                content=ft.Text(
+                                    "Sign In",
+                                    size=12,
+                                    weight=ft.FontWeight.W_600,
+                                    color=TEXT,
+                                ),
+                            ),
+                            ft.Container(
+                                bgcolor=GMAIL_BLUE,
+                                border_radius=10,
+                                padding=pad(10, 5, 10, 5),
+                                ink=True,
+                                on_click=lambda e: open_auth_sheet("signup"),
+                                content=ft.Text(
+                                    "Create Account",
+                                    size=12,
+                                    weight=ft.FontWeight.W_700,
+                                    color=TEXT,
+                                ),
                             ),
                         ],
                         spacing=8,
@@ -1119,9 +1320,9 @@ async def main(page: ft.Page):
             ACCOUNTS[email]["location"] = profile["location"]
             ACCOUNTS[email]["bio"] = profile["bio"]
             ACCOUNTS[email]["avatar_src"] = profile["avatar_src"]
+            ACCOUNTS[email]["liked_ids"] = list(liked_ids)
             save_accounts_async()
 
-        # Propagate updated avatar & username to user's posts
         changed_posts = False
         if email:
             for p in POSTS:
@@ -1140,17 +1341,9 @@ async def main(page: ft.Page):
                 )
             else:
                 await prefs.remove("cl_gmail_session")
-            await prefs.set(
-                "cl_guest_profile",
-                json.dumps(
-                    {
-                        "username": profile["username"],
-                        "location": profile["location"],
-                        "bio": profile["bio"],
-                        "avatar_src": profile["avatar_src"],
-                    }
-                ),
-            )
+                await prefs.set(
+                    "cl_guest_likes", json.dumps(list(liked_ids))
+                )
         except Exception:
             pass
 
@@ -1159,18 +1352,56 @@ async def main(page: ft.Page):
         acc = ACCOUNTS.get(clean, {})
         profile["email"] = clean
         profile["username"] = acc.get("username") or clean.split("@")[0]
-        profile["location"] = acc.get("location") or profile["location"] or "Davao City"
-        profile["bio"] = acc.get("bio") or profile["bio"]
-        if acc.get("avatar_src"):
-            profile["avatar_src"] = (
-                resolve_media_src(acc["avatar_src"]) or acc["avatar_src"]
-            )
+        profile["location"] = acc.get("location") or "Davao City"
+        profile["bio"] = acc.get("bio") or "Component hunter & builder"
+        av = acc.get("avatar_src")
+        profile["avatar_src"] = resolve_media_src(av, is_avatar=True) if av else None
+        liked_ids.clear()
+        for pid in acc.get("liked_ids", []):
+            if isinstance(pid, str):
+                liked_ids.add(pid)
 
-    # ---------- Dedicated File Pickers (1. Post Image, 2. Profile Avatar) ----------
+    def reset_to_guest_session():
+        profile["email"] = ""
+        profile["username"] = "Guest"
+        profile["location"] = "Davao City"
+        profile["bio"] = "Component hunter & builder"
+        profile["avatar_src"] = None
+        liked_ids.clear()
+
+    # ---------- Dedicated File Pickers (1. Post Image, 2. Auto-Cropped Profile Avatar) ----------
     post_upload_cb = {"on_progress": None, "on_done": None, "on_error": None}
     avatar_upload_cb = {"on_progress": None, "on_done": None, "on_error": None}
 
-    def _finish_upload_from_disk(filename: str, binding: dict):
+    async def _process_raw_photo_async(
+        raw_bytes: bytes, filename: str, is_avatar: bool, binding: dict
+    ):
+        cb = binding.get("on_progress")
+        if cb:
+            cb(
+                "Auto-cropping square profile photo..."
+                if is_avatar
+                else "Optimizing & saving photo..."
+            )
+        try:
+            same_origin_url, processed_bytes = await asyncio.to_thread(
+                store_image_bytes, raw_bytes, filename, is_avatar
+            )
+            done_cb = binding.get("on_done")
+            if done_cb:
+                done_cb(
+                    same_origin_url,
+                    processed_bytes,
+                    "Profile photo auto-cropped (1:1)!"
+                    if is_avatar
+                    else f"Photo ready: {filename}",
+                )
+        except Exception as ex:
+            err_cb = binding.get("on_error")
+            if err_cb:
+                err_cb(f"Image processing failed: {ex}")
+
+    def _finish_upload_from_disk(filename: str, is_avatar: bool, binding: dict):
         local_path = os.path.join(TEMP_UPLOAD_FOLDER, filename)
         if not os.path.exists(local_path):
             err_cb = binding.get("on_error")
@@ -1184,16 +1415,15 @@ async def main(page: ft.Page):
                 os.remove(local_path)
             except OSError:
                 pass
-            same_origin_url = store_image_bytes(raw_bytes, filename)
-            done_cb = binding.get("on_done")
-            if done_cb:
-                done_cb(same_origin_url, raw_bytes, f"Photo ready: {filename}")
+            page.run_task(
+                _process_raw_photo_async, raw_bytes, filename, is_avatar, binding
+            )
         except Exception as ex:
             err_cb = binding.get("on_error")
             if err_cb:
-                err_cb(f"Image processing failed: {ex}")
+                err_cb(f"File read error: {ex}")
 
-    def _make_upload_progress_handler(binding: dict):
+    def _make_upload_progress_handler(is_avatar: bool, binding: dict):
         def _handler(e: ft.FilePickerUploadEvent):
             if e.error:
                 cb = binding.get("on_error")
@@ -1206,12 +1436,15 @@ async def main(page: ft.Page):
                     cb(f"Uploading {e.file_name}... {int(e.progress * 100)}%")
                 return
             if e.progress == 1.0:
-                _finish_upload_from_disk(e.file_name, binding)
+                _finish_upload_from_disk(e.file_name, is_avatar, binding)
 
         return _handler
 
     async def _handle_picked_files(
-        files: list[ft.FilePickerFile], picker: ft.FilePicker, binding: dict
+        files: list[ft.FilePickerFile],
+        picker: ft.FilePicker,
+        is_avatar: bool,
+        binding: dict,
     ):
         if not files:
             cb = binding.get("on_progress")
@@ -1219,27 +1452,12 @@ async def main(page: ft.Page):
                 cb("No photo selected.")
             return
         selected = files[0]
-        # Fast path: `with_data=True` delivers bytes directly in one step!
         if selected.bytes:
-            cb = binding.get("on_progress")
-            if cb:
-                cb("Saving photo...")
-            try:
-                same_origin_url = store_image_bytes(selected.bytes, selected.name)
-                done_cb = binding.get("on_done")
-                if done_cb:
-                    done_cb(
-                        same_origin_url,
-                        selected.bytes,
-                        f"Photo uploaded: {selected.name}",
-                    )
-            except Exception as ex:
-                err_cb = binding.get("on_error")
-                if err_cb:
-                    err_cb(f"Failed to save photo: {ex}")
+            await _process_raw_photo_async(
+                selected.bytes, selected.name, is_avatar, binding
+            )
             return
 
-        # Fallback streaming upload path if bytes were not embedded
         cb = binding.get("on_progress")
         if cb:
             cb(f"Uploading {selected.name}...")
@@ -1255,42 +1473,75 @@ async def main(page: ft.Page):
         )
 
     async def on_post_files_picked(e: ft.FilePickerResultEvent):
-        await _handle_picked_files(e.files, post_picker, post_upload_cb)
+        await _handle_picked_files(
+            e.files, post_picker, is_avatar=False, binding=post_upload_cb
+        )
 
     async def on_avatar_files_picked(e: ft.FilePickerResultEvent):
-        await _handle_picked_files(e.files, avatar_picker, avatar_upload_cb)
+        await _handle_picked_files(
+            e.files, avatar_picker, is_avatar=True, binding=avatar_upload_cb
+        )
 
     post_picker = ft.FilePicker(
         on_result=on_post_files_picked,
-        on_upload=_make_upload_progress_handler(post_upload_cb),
+        on_upload=_make_upload_progress_handler(False, post_upload_cb),
     )
     avatar_picker = ft.FilePicker(
         on_result=on_avatar_files_picked,
-        on_upload=_make_upload_progress_handler(avatar_upload_cb),
+        on_upload=_make_upload_progress_handler(True, avatar_upload_cb),
     )
-    for pk in (post_picker, avatar_picker):
-        if pk not in page.services:
-            page.services.append(pk)
+    _attach_service(page, post_picker)
+    _attach_service(page, avatar_picker)
 
     async def fallback_pick_post_photo(e):
         files = await post_picker.pick_files(
             allow_multiple=False,
             file_type=ft.FilePickerFileType.IMAGE,
             with_data=True,
-            compression_quality=80,
+            compression_quality=82,
             cancel_upload_on_window_blur=False,
         )
-        await _handle_picked_files(files, post_picker, post_upload_cb)
+        await _handle_picked_files(files, post_picker, False, post_upload_cb)
 
     async def fallback_pick_avatar_photo(e):
         files = await avatar_picker.pick_files(
             allow_multiple=False,
             file_type=ft.FilePickerFileType.IMAGE,
             with_data=True,
-            compression_quality=80,
+            compression_quality=85,
             cancel_upload_on_window_blur=False,
         )
-        await _handle_picked_files(files, avatar_picker, avatar_upload_cb)
+        await _handle_picked_files(files, avatar_picker, True, avatar_upload_cb)
+
+    def make_photo_picker_button(label: str, icon, for_avatar: bool, height: int = 42):
+        target_picker = avatar_picker if for_avatar else post_picker
+        fallback_fn = fallback_pick_avatar_photo if for_avatar else fallback_pick_post_photo
+        if hasattr(ft, "PickFiles"):
+            return ft.Button(
+                content=label,
+                icon=icon,
+                bgcolor=SURFACE,
+                color=TEXT,
+                icon_color=ACCENT,
+                height=height,
+                action=ft.PickFiles(
+                    target_picker,
+                    allow_multiple=False,
+                    file_type=ft.FilePickerFileType.IMAGE,
+                    with_data=True,
+                    compression_quality=85 if for_avatar else 82,
+                    cancel_upload_on_window_blur=False,
+                ),
+            )
+        return ft.Button(
+            content=label,
+            icon=icon,
+            bgcolor=SURFACE,
+            color=TEXT,
+            icon_color=ACCENT,
+            height=height,
+            on_click=fallback_fn,
+        )
 
     # ---------- Google OAuth 2.0 callback handler ----------
     async def on_oauth_login(e):
@@ -1304,15 +1555,21 @@ async def main(page: ft.Page):
             return
         g_name = (u.get("name") or email.split("@")[0]).strip()
         g_pic_raw = (u.get("picture") or "").strip()
-        cached_pic = cache_external_image(g_pic_raw) if g_pic_raw else None
+        cached_pic = (
+            await asyncio.to_thread(cache_external_image, g_pic_raw, True)
+            if g_pic_raw
+            else None
+        )
 
         existing = ACCOUNTS.get(email, {})
         ACCOUNTS[email] = {
+            "user_id": existing.get("user_id") or uuid.uuid4().hex[:10],
             "email": email,
             "username": existing.get("username") or g_name,
-            "location": existing.get("location") or profile["location"] or "Davao City",
-            "bio": existing.get("bio") or profile["bio"],
+            "location": existing.get("location") or "Davao City",
+            "bio": existing.get("bio") or "Component hunter & builder",
             "avatar_src": existing.get("avatar_src") or cached_pic,
+            "liked_ids": existing.get("liked_ids", []),
             "salt": existing.get("salt", ""),
             "pw_hash": existing.get("pw_hash", ""),
             "oauth_provider": "google",
@@ -1368,15 +1625,142 @@ async def main(page: ft.Page):
         return sheet
 
     def handle_like_changed(post, liked_now: bool):
+        if profile["email"] and profile["email"] in ACCOUNTS:
+            ACCOUNTS[profile["email"]]["liked_ids"] = list(liked_ids)
+            save_accounts_async()
+        else:
+            page.run_task(persist_client_session)
+
         if liked_now:
             NOTIFICATIONS.insert(
                 0,
                 {
+                    "target_email": post.get("author_email", ""),
+                    "actor_email": profile["email"],
                     "text": f'{profile["username"]} liked "{post["description"][:36]}"',
                     "meta": "Just now",
                 },
             )
         broadcast_sync()
+
+    # ---------- View Any User's Individual Public Profile ----------
+    def open_user_public_profile(post):
+        author_email = (post.get("author_email") or "").strip().lower()
+        if author_email and author_email == (profile["email"] or "").lower():
+            open_profile_settings()
+            return
+
+        acc = ACCOUNTS.get(author_email, {}) if author_email else {}
+        uname = acc.get("username") or post.get("username") or "User"
+        uloc = acc.get("location") or extract_location(post)
+        ubio = acc.get("bio") or "Component Locator member"
+        uav = lookup_author_avatar(post)
+
+        user_posts = [
+            p
+            for p in POSTS
+            if (author_email and (p.get("author_email") or "").lower() == author_email)
+            or (not author_email and p.get("username") == uname)
+        ]
+
+        def filter_by_author(e):
+            search_query["value"] = uname
+            if search_ref.current:
+                search_ref.current.value = uname
+                search_ref.current.update()
+            render_feed()
+            feed.update()
+            page.pop_dialog()
+
+        header = ft.Row(
+            [
+                avatar(
+                    56,
+                    image_src=uav,
+                    name=uname,
+                    border_color=GMAIL_BLUE if author_email else ACCENT,
+                ),
+                ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                ft.Text(
+                                    uname,
+                                    size=16,
+                                    weight=ft.FontWeight.W_700,
+                                    color=TEXT,
+                                ),
+                                *(
+                                    [
+                                        ft.Icon(
+                                            ft.Icons.VERIFIED_ROUNDED,
+                                            color=GMAIL_BLUE,
+                                            size=16,
+                                        )
+                                    ]
+                                    if author_email
+                                    else []
+                                ),
+                            ],
+                            spacing=6,
+                        ),
+                        ft.Text(uloc, size=12, color=MUTED),
+                    ],
+                    spacing=2,
+                    expand=True,
+                ),
+            ],
+            spacing=12,
+        )
+
+        stats = ft.Row(
+            [
+                ft.Container(
+                    bgcolor=SURFACE,
+                    border_radius=12,
+                    padding=pad(12, 10, 12, 10),
+                    expand=True,
+                    content=ft.Column(
+                        [
+                            ft.Text(
+                                str(val),
+                                size=16,
+                                weight=ft.FontWeight.W_700,
+                                color=TEXT,
+                            ),
+                            ft.Text(lbl, size=12, color=MUTED),
+                        ],
+                        spacing=2,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                )
+                for lbl, val in [
+                    ("Posts", len(user_posts)),
+                    ("Likes", sum(p.get("likes", 0) for p in user_posts)),
+                    ("Comments", sum(p.get("comments", 0) for p in user_posts)),
+                ]
+            ],
+            spacing=8,
+        )
+        filter_btn, _ = loading_pill_btn(
+            f"View {uname}'s Posts ({len(user_posts)})",
+            filter_by_author,
+            icon=ft.Icons.GRID_VIEW_ROUNDED,
+        )
+        show_sheet(
+            header,
+            [
+                ft.Container(
+                    bgcolor=SURFACE,
+                    border_radius=12,
+                    padding=pad(12, 10, 12, 10),
+                    content=ft.Text(ubio, size=13, color=TEXT_BODY),
+                ),
+                stats,
+                filter_btn,
+            ],
+            spacing=12,
+        )
 
     def open_comments(post, refresh_post_count):
         clist = post.setdefault("comment_list", [])
@@ -1469,6 +1853,8 @@ async def main(page: ft.Page):
             NOTIFICATIONS.insert(
                 0,
                 {
+                    "target_email": post.get("author_email", ""),
+                    "actor_email": profile["email"],
                     "text": f'{profile["username"]} commented: "{text[:40]}"',
                     "meta": "Just now",
                 },
@@ -1581,6 +1967,20 @@ async def main(page: ft.Page):
                 border_radius=12,
                 padding=pad(14, 12, 14, 12),
                 ink=True,
+                on_click=lambda e: (page.pop_dialog(), open_user_public_profile(post)),
+                content=ft.Row(
+                    [
+                        ft.Icon(ft.Icons.PERSON_OUTLINE, color=TEXT, size=22),
+                        ft.Text(f'View {post["username"]}\'s Profile', size=14, color=TEXT),
+                    ],
+                    spacing=12,
+                ),
+            ),
+            ft.Container(
+                bgcolor=SURFACE,
+                border_radius=12,
+                padding=pad(14, 12, 14, 12),
+                ink=True,
                 on_click=lambda e: (page.pop_dialog(), open_map(post)),
                 content=ft.Row(
                     [
@@ -1589,7 +1989,7 @@ async def main(page: ft.Page):
                     ],
                     spacing=12,
                 ),
-            )
+            ),
         ]
         if can_delete:
             option_controls.append(
@@ -1623,7 +2023,7 @@ async def main(page: ft.Page):
                         [
                             ft.Icon(ft.Icons.LOCK_OUTLINE, color=MUTED, size=20),
                             ft.Text(
-                                f"Posted by verified Gmail user ({post['username']})",
+                                f"Owned by {post['username']} (sign into their account to delete)",
                                 size=13,
                                 color=MUTED,
                                 expand=True,
@@ -1644,6 +2044,7 @@ async def main(page: ft.Page):
             on_map=open_map,
             on_comments=open_comments,
             on_more=open_more,
+            on_author_click=open_user_public_profile,
         )
 
     feed = ft.ListView(
@@ -1690,7 +2091,7 @@ async def main(page: ft.Page):
                                 color=TEXT,
                             ),
                             ft.Text(
-                                "Tap the + button below to share a component photo, price, and location.",
+                                "Create an account and tap + below to share a component photo, price, and location.",
                                 size=13,
                                 color=MUTED,
                                 text_align=ft.TextAlign.CENTER,
@@ -1733,6 +2134,14 @@ async def main(page: ft.Page):
             await search_ref.current.focus()
 
     def open_notifications(e):
+        my_email = (profile["email"] or "").lower()
+        visible_notifs = [
+            n
+            for n in NOTIFICATIONS
+            if not n.get("target_email")
+            or not my_email
+            or n.get("target_email", "").lower() == my_email
+        ]
         items = (
             [
                 ft.Container(
@@ -1758,9 +2167,9 @@ async def main(page: ft.Page):
                         spacing=10,
                     ),
                 )
-                for n in NOTIFICATIONS[:20]
+                for n in visible_notifs[:20]
             ]
-            if NOTIFICATIONS
+            if visible_notifs
             else [
                 ft.Container(
                     padding=pad(0, 28, 0, 28),
@@ -1773,7 +2182,7 @@ async def main(page: ft.Page):
             "Notifications", [ft.ListView(controls=items, height=240, spacing=8)]
         )
 
-    # ---------- Create Post Sheet (with guaranteed same-origin photo preview & post) ----------
+    # ---------- Create Post Sheet (with photo upload spinner & Post spinner) ----------
     def open_create_post(e):
         draft_media = {"src": None, "busy": False}
         desc = field(
@@ -1787,11 +2196,22 @@ async def main(page: ft.Page):
         labels = field("Tags (comma-separated)", "e.g. Resistor, ESP32, MOSFET")
         loc = field("Location", value=profile["location"])
         img_url_field = field("Or paste external Image URL (optional)", "https://...")
+
+        upload_spinner = ft.ProgressRing(
+            width=16, height=16, stroke_width=2.2, color=ACCENT, visible=False
+        )
         upload_note = ft.Text(
             "Select a photo from your device or paste an image link",
             size=12,
             color=MUTED,
+            expand=True,
         )
+        upload_status_row = ft.Row(
+            [upload_spinner, upload_note],
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
         fit_cover = ft.BoxFit.COVER if hasattr(ft, "BoxFit") else "cover"
         preview_box = ft.Container(
             height=150,
@@ -1804,9 +2224,13 @@ async def main(page: ft.Page):
         err = ft.Text("", size=12, color=ACCENT, visible=False)
 
         def set_progress(msg: str):
-            draft_media["busy"] = msg.startswith("Uploading") or msg.startswith(
-                "Saving"
+            is_busy = (
+                msg.startswith("Uploading")
+                or msg.startswith("Optimizing")
+                or msg.startswith("Auto-cropping")
             )
+            draft_media["busy"] = is_busy
+            upload_spinner.visible = is_busy
             upload_note.value = msg
             upload_note.color = MUTED
             page.update()
@@ -1814,6 +2238,7 @@ async def main(page: ft.Page):
         def set_done(same_origin_src: str, raw_bytes: bytes | None, msg: str):
             draft_media["busy"] = False
             draft_media["src"] = same_origin_src
+            upload_spinner.visible = False
             preview_box.content = ft.Image(
                 src=raw_bytes if raw_bytes else same_origin_src,
                 height=150,
@@ -1829,6 +2254,7 @@ async def main(page: ft.Page):
 
         def set_error(msg: str):
             draft_media["busy"] = False
+            upload_spinner.visible = False
             upload_note.value = msg
             upload_note.color = ACCENT
             page.update()
@@ -1837,35 +2263,14 @@ async def main(page: ft.Page):
         post_upload_cb["on_done"] = set_done
         post_upload_cb["on_error"] = set_error
 
-        if hasattr(ft, "PickFiles"):
-            pick_btn = ft.Button(
-                content="Upload Photo from Device",
-                icon=ft.Icons.ADD_A_PHOTO_OUTLINED,
-                bgcolor=SURFACE,
-                color=TEXT,
-                icon_color=ACCENT,
-                height=44,
-                action=ft.PickFiles(
-                    post_picker,
-                    allow_multiple=False,
-                    file_type=ft.FilePickerFileType.IMAGE,
-                    with_data=True,
-                    compression_quality=80,
-                    cancel_upload_on_window_blur=False,
-                ),
-            )
-        else:
-            pick_btn = ft.Button(
-                content="Upload Photo from Device",
-                icon=ft.Icons.ADD_A_PHOTO_OUTLINED,
-                bgcolor=SURFACE,
-                color=TEXT,
-                icon_color=ACCENT,
-                height=44,
-                on_click=fallback_pick_post_photo,
-            )
+        pick_btn = make_photo_picker_button(
+            "Upload Photo from Device",
+            ft.Icons.ADD_A_PHOTO_OUTLINED,
+            for_avatar=False,
+            height=44,
+        )
 
-        def submit(e):
+        async def submit(e):
             if draft_media["busy"]:
                 err.value = "Please wait a moment for the photo upload to finish."
                 err.visible = True
@@ -1877,16 +2282,21 @@ async def main(page: ft.Page):
                 err.update()
                 return
 
+            err.visible = False
+            set_post_loading(True, "Publishing post...")
+            page.update()
+
             final_image_src = draft_media["src"]
             typed_url = (img_url_field.value or "").strip()
             if not final_image_src and typed_url:
-                resolved_typed = resolve_media_src(typed_url)
+                resolved_typed = await asyncio.to_thread(resolve_media_src, typed_url)
                 if not resolved_typed:
+                    set_post_loading(False)
                     err.value = (
                         "Could not load that image URL. Try uploading the photo directly."
                     )
                     err.visible = True
-                    err.update()
+                    page.update()
                     return
                 final_image_src = resolved_typed
 
@@ -1921,6 +2331,8 @@ async def main(page: ft.Page):
             NOTIFICATIONS.insert(
                 0,
                 {
+                    "target_email": "",
+                    "actor_email": profile["email"],
                     "text": f'{profile["username"]} posted "{text[:36]}" ({formatted_price})',
                     "meta": "Just now",
                 },
@@ -1933,9 +2345,35 @@ async def main(page: ft.Page):
             page.pop_dialog()
             broadcast_sync()
 
+        post_btn, set_post_loading = loading_pill_btn(
+            "Post",
+            submit,
+            loading_label="Publishing post...",
+        )
+
+        posting_as = ft.Row(
+            [
+                avatar(
+                    26,
+                    image_src=profile["avatar_src"],
+                    name=profile["username"],
+                    border_color=GMAIL_BLUE if profile["email"] else ACCENT,
+                ),
+                ft.Text(
+                    f'Posting as {profile["username"]}'
+                    + (f' ({profile["email"]})' if profile["email"] else " (Guest)"),
+                    size=12,
+                    color=MUTED,
+                    expand=True,
+                ),
+            ],
+            spacing=8,
+        )
+
         show_sheet(
             "Create Post",
             [
+                posting_as,
                 desc,
                 ft.Row(
                     [ft.Container(price, expand=True), ft.Container(loc, expand=True)],
@@ -1943,16 +2381,352 @@ async def main(page: ft.Page):
                 ),
                 labels,
                 ft.Row([ft.Container(pick_btn, expand=True)]),
-                upload_note,
+                upload_status_row,
                 preview_box,
                 img_url_field,
                 err,
-                pill_btn("Post", submit),
+                post_btn,
             ],
         )
 
-    # ---------- Profile, Profile Picture & Gmail Account Connection Sheet ----------
-    def open_profile(e=None):
+    # ---------- Dedicated Individual Account Sign-In / Create-Account Sheet ----------
+    def open_auth_sheet(initial_mode: str = "signin"):
+        mode_state = {"mode": initial_mode}
+        signup_avatar = {"src": None, "bytes": None, "busy": False}
+
+        tab_signin_btn = ft.Container(expand=True, height=38, border_radius=10, alignment=CENTER, ink=True)
+        tab_signup_btn = ft.Container(expand=True, height=38, border_radius=10, alignment=CENTER, ink=True)
+
+        # Sign-In fields
+        si_email = field("Gmail Address", "yourname@gmail.com")
+        si_pw = field(
+            "Password",
+            "Enter your account password",
+            password=True,
+            can_reveal_password=True,
+        )
+        si_err = ft.Text("", size=12, color=ACCENT, visible=False)
+
+        # Create-Account fields + Auto-Cropped Profile Picture Picker
+        su_avatar_preview = ft.Container(
+            content=avatar(64, icon=ft.Icons.ADD_A_PHOTO_OUTLINED, border_color=GMAIL_BLUE)
+        )
+        su_av_spinner = ft.ProgressRing(
+            width=15, height=15, stroke_width=2.2, color=GMAIL_BLUE, visible=False
+        )
+        su_av_note = ft.Text(
+            "Optional: auto-crops to 1:1 square", size=12, color=MUTED
+        )
+        su_pick_btn = make_photo_picker_button(
+            "Choose Profile Photo",
+            ft.Icons.CAMERA_ALT_OUTLINED,
+            for_avatar=True,
+            height=36,
+        )
+
+        def su_av_progress(msg: str):
+            busy_now = (
+                msg.startswith("Uploading")
+                or msg.startswith("Auto-cropping")
+                or msg.startswith("Optimizing")
+            )
+            signup_avatar["busy"] = busy_now
+            su_av_spinner.visible = busy_now
+            su_av_note.value = msg
+            su_av_note.color = MUTED
+            page.update()
+
+        def su_av_done(same_origin_src: str, raw_bytes: bytes | None, msg: str):
+            signup_avatar["busy"] = False
+            signup_avatar["src"] = same_origin_src
+            signup_avatar["bytes"] = raw_bytes
+            su_av_spinner.visible = False
+            su_avatar_preview.content = avatar(
+                64,
+                image_src=raw_bytes if raw_bytes else same_origin_src,
+                border_color=GMAIL_BLUE,
+            )
+            su_av_note.value = msg
+            su_av_note.color = BADGE_BG
+            page.update()
+
+        def su_av_error(msg: str):
+            signup_avatar["busy"] = False
+            su_av_spinner.visible = False
+            su_av_note.value = msg
+            su_av_note.color = ACCENT
+            page.update()
+
+        avatar_upload_cb["on_progress"] = su_av_progress
+        avatar_upload_cb["on_done"] = su_av_done
+        avatar_upload_cb["on_error"] = su_av_error
+
+        su_name = field("Display Name", "e.g. Alex Electronics")
+        su_email = field("Gmail Address", "yourname@gmail.com")
+        su_pw = field(
+            "Create Password",
+            "At least 6 characters",
+            password=True,
+            can_reveal_password=True,
+        )
+        su_loc = field("City / Location", value="Davao City")
+        su_err = ft.Text("", size=12, color=ACCENT, visible=False)
+
+        async def do_signin(e):
+            raw_email = (si_email.value or "").strip().lower()
+            raw_pw = si_pw.value or ""
+            if not _is_valid_gmail(raw_email):
+                si_err.value = "Please enter a valid @gmail.com address."
+                si_err.visible = True
+                si_err.update()
+                return
+            if not raw_pw:
+                si_err.value = "Please enter your password."
+                si_err.visible = True
+                si_err.update()
+                return
+
+            si_err.visible = False
+            set_signin_loading(True, "Signing into Gmail account...")
+            page.update()
+
+            existing = ACCOUNTS.get(raw_email)
+            if not existing:
+                set_signin_loading(False)
+                si_err.value = (
+                    "No account found for that Gmail yet. Tap 'Create Account' above!"
+                )
+                si_err.visible = True
+                page.update()
+                return
+
+            _, check_hash = await asyncio.to_thread(
+                _hash_password, raw_pw, existing.get("salt")
+            )
+            if not hmac.compare_digest(check_hash, existing.get("pw_hash", "")):
+                set_signin_loading(False)
+                si_err.value = "Incorrect password. Please try again."
+                si_err.visible = True
+                page.update()
+                return
+
+            apply_account_to_session(raw_email)
+            await persist_client_session()
+            refresh_header_identity()
+            render_feed()
+            page.pop_dialog()
+            page.update()
+
+        async def do_signup(e):
+            if signup_avatar["busy"]:
+                su_err.value = "Please wait for your profile photo to finish cropping."
+                su_err.visible = True
+                su_err.update()
+                return
+            chosen_name = (su_name.value or "").strip()
+            raw_email = (su_email.value or "").strip().lower()
+            raw_pw = su_pw.value or ""
+            chosen_loc = (su_loc.value or "").strip() or "Davao City"
+
+            if not chosen_name:
+                su_err.value = "Please enter a display name for your account."
+                su_err.visible = True
+                su_err.update()
+                return
+            if not _is_valid_gmail(raw_email):
+                su_err.value = "Please enter a valid @gmail.com address."
+                su_err.visible = True
+                su_err.update()
+                return
+            if len(raw_pw) < 6:
+                su_err.value = "Password must be at least 6 characters."
+                su_err.visible = True
+                su_err.update()
+                return
+            if raw_email in ACCOUNTS:
+                su_err.value = (
+                    "That Gmail already has an account. Switch to 'Sign In' above!"
+                )
+                su_err.visible = True
+                su_err.update()
+                return
+
+            su_err.visible = False
+            set_signup_loading(True, "Creating your Gmail account...")
+            page.update()
+
+            def _create_account_bg():
+                salt, pw_hash = _hash_password(raw_pw)
+                av_src = signup_avatar["src"] or fetch_gravatar_avatar(raw_email)
+                if supabase:
+                    try:
+                        supabase.auth.sign_up({"email": raw_email, "password": raw_pw})
+                    except Exception:
+                        pass
+                return salt, pw_hash, av_src
+
+            salt, pw_hash, final_av = await asyncio.to_thread(_create_account_bg)
+            ACCOUNTS[raw_email] = {
+                "user_id": uuid.uuid4().hex[:10],
+                "email": raw_email,
+                "username": chosen_name,
+                "location": chosen_loc,
+                "bio": "Component hunter & builder",
+                "avatar_src": final_av,
+                "liked_ids": [],
+                "salt": salt,
+                "pw_hash": pw_hash,
+            }
+            save_accounts_async()
+            apply_account_to_session(raw_email)
+            await persist_client_session()
+            avatar_upload_cb["on_progress"] = None
+            avatar_upload_cb["on_done"] = None
+            avatar_upload_cb["on_error"] = None
+            refresh_header_identity()
+            render_feed()
+            page.pop_dialog()
+            page.update()
+            broadcast_sync()
+
+        signin_btn, set_signin_loading = loading_pill_btn(
+            "Sign In with Gmail",
+            do_signin,
+            bgcolor=GMAIL_BLUE,
+            text_color=TEXT,
+            icon=ft.Icons.LOGIN_ROUNDED,
+            loading_label="Signing in...",
+        )
+        signup_btn, set_signup_loading = loading_pill_btn(
+            "Create Gmail Account",
+            do_signup,
+            bgcolor=ACCENT,
+            text_color=ON_ACCENT,
+            icon=ft.Icons.PERSON_ADD_ALT_1_ROUNDED,
+            loading_label="Creating account...",
+        )
+
+        si_email.on_submit = do_signin
+        si_pw.on_submit = do_signin
+
+        body_holder = ft.Column(spacing=10, tight=True)
+
+        def refresh_tabs():
+            is_si = mode_state["mode"] == "signin"
+            tab_signin_btn.bgcolor = GMAIL_BLUE if is_si else SURFACE
+            tab_signin_btn.content = ft.Text(
+                "Sign In",
+                size=13,
+                weight=ft.FontWeight.W_700 if is_si else ft.FontWeight.W_500,
+                color=TEXT if is_si else MUTED,
+            )
+            tab_signup_btn.bgcolor = ACCENT if not is_si else SURFACE
+            tab_signup_btn.content = ft.Text(
+                "Create Account",
+                size=13,
+                weight=ft.FontWeight.W_700 if not is_si else ft.FontWeight.W_500,
+                color=ON_ACCENT if not is_si else MUTED,
+            )
+            if is_si:
+                body_holder.controls = [
+                    ft.Text(
+                        "Sign into your individual Gmail account to sync your posts, likes, and profile picture.",
+                        size=12,
+                        color=MUTED,
+                    ),
+                    si_email,
+                    si_pw,
+                    si_err,
+                    signin_btn,
+                ]
+            else:
+                body_holder.controls = [
+                    ft.Row(
+                        [
+                            su_avatar_preview,
+                            ft.Column(
+                                [
+                                    su_pick_btn,
+                                    ft.Row(
+                                        [su_av_spinner, su_av_note],
+                                        spacing=6,
+                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                    ),
+                                ],
+                                spacing=4,
+                                expand=True,
+                            ),
+                        ],
+                        spacing=12,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    su_name,
+                    su_email,
+                    su_pw,
+                    su_loc,
+                    su_err,
+                    signup_btn,
+                ]
+
+        def switch_mode(new_mode: str):
+            mode_state["mode"] = new_mode
+            refresh_tabs()
+            page.update()
+
+        tab_signin_btn.on_click = lambda e: switch_mode("signin")
+        tab_signup_btn.on_click = lambda e: switch_mode("signup")
+        refresh_tabs()
+
+        extra_oauth: list[ft.Control] = []
+        if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET and GoogleOAuthProvider:
+            async def start_oauth(e):
+                set_oauth_loading(True, "Opening Google Sign-In...")
+                page.update()
+                provider = GoogleOAuthProvider(
+                    client_id=GOOGLE_CLIENT_ID,
+                    client_secret=GOOGLE_CLIENT_SECRET,
+                    redirect_url=f"{PUBLIC_APP_URL}/oauth_callback",
+                )
+                page.pop_dialog()
+                await page.login(provider)
+
+            oauth_btn, set_oauth_loading = loading_pill_btn(
+                "Continue with Google OAuth",
+                start_oauth,
+                bgcolor=TEXT,
+                text_color=ON_ACCENT,
+                icon=ft.Icons.ACCOUNT_CIRCLE_OUTLINED,
+                loading_label="Opening Google...",
+            )
+            extra_oauth.append(oauth_btn)
+
+        tabs_bar = ft.Container(
+            bgcolor=SURFACE,
+            border_radius=12,
+            padding=pad(4, 4, 4, 4),
+            content=ft.Row([tab_signin_btn, tab_signup_btn], spacing=6),
+        )
+        apk_hint: list[ft.Control] = []
+        if os.path.exists(BUNDLED_APK_DST):
+            apk_hint.append(
+                ft.Button(
+                    content="Download Updated Android App (.apk v1.3)",
+                    icon=ft.Icons.ANDROID_ROUNDED,
+                    bgcolor=SURFACE,
+                    color=BADGE_BG,
+                    icon_color=BADGE_BG,
+                    height=38,
+                    url=f"{PUBLIC_APP_URL}/component-locator.apk",
+                )
+            )
+        show_sheet(
+            "Gmail Account",
+            [tabs_bar, *extra_oauth, body_holder, *apk_hint],
+            spacing=12,
+        )
+
+    # ---------- Signed-In Profile Settings & Auto-Cropped PFP Sheet ----------
+    def open_profile_settings(e=None):
         mine = [
             p
             for p in POSTS
@@ -1960,22 +2734,33 @@ async def main(page: ft.Page):
                 profile["email"]
                 and (p.get("author_email") or "").lower() == profile["email"].lower()
             )
-            or (not profile["email"] and p.get("username") == profile["username"])
         ]
 
         sheet_avatar_holder = ft.Container(
             content=avatar(
-                68,
+                72,
                 image_src=profile["avatar_src"],
                 name=profile["username"],
                 border_color=GMAIL_BLUE if profile["email"] else ACCENT,
             )
         )
+        av_spinner = ft.ProgressRing(
+            width=15, height=15, stroke_width=2.2, color=ACCENT, visible=False
+        )
         avatar_status = ft.Text(
-            "Tap below to upload a custom profile picture", size=12, color=MUTED
+            "Photos are automatically center-cropped to 1:1 square",
+            size=12,
+            color=MUTED,
+            expand=True,
         )
 
         def on_av_progress(msg: str):
+            is_busy = (
+                msg.startswith("Uploading")
+                or msg.startswith("Auto-cropping")
+                or msg.startswith("Optimizing")
+            )
+            av_spinner.visible = is_busy
             avatar_status.value = msg
             avatar_status.color = MUTED
             page.update()
@@ -1984,15 +2769,16 @@ async def main(page: ft.Page):
             await persist_client_session()
 
         def on_av_done(same_origin_src: str, raw_bytes: bytes | None, msg: str):
+            av_spinner.visible = False
             profile["avatar_src"] = same_origin_src
             sync_profile_to_account()
             sheet_avatar_holder.content = avatar(
-                68,
+                72,
                 image_src=raw_bytes if raw_bytes else same_origin_src,
                 name=profile["username"],
                 border_color=GMAIL_BLUE if profile["email"] else ACCENT,
             )
-            avatar_status.value = "Profile picture updated!"
+            avatar_status.value = msg
             avatar_status.color = BADGE_BG
             refresh_header_identity()
             render_feed()
@@ -2001,6 +2787,7 @@ async def main(page: ft.Page):
             broadcast_sync()
 
         def on_av_error(msg: str):
+            av_spinner.visible = False
             avatar_status.value = msg
             avatar_status.color = ACCENT
             page.update()
@@ -2009,35 +2796,13 @@ async def main(page: ft.Page):
         avatar_upload_cb["on_done"] = on_av_done
         avatar_upload_cb["on_error"] = on_av_error
 
-        if hasattr(ft, "PickFiles"):
-            change_photo_btn = ft.Button(
-                content="Upload Profile Photo",
-                icon=ft.Icons.CAMERA_ALT_OUTLINED,
-                bgcolor=SURFACE,
-                color=TEXT,
-                icon_color=ACCENT,
-                height=38,
-                action=ft.PickFiles(
-                    avatar_picker,
-                    allow_multiple=False,
-                    file_type=ft.FilePickerFileType.IMAGE,
-                    with_data=True,
-                    compression_quality=80,
-                    cancel_upload_on_window_blur=False,
-                ),
-            )
-        else:
-            change_photo_btn = ft.Button(
-                content="Upload Profile Photo",
-                icon=ft.Icons.CAMERA_ALT_OUTLINED,
-                bgcolor=SURFACE,
-                color=TEXT,
-                icon_color=ACCENT,
-                height=38,
-                on_click=fallback_pick_avatar_photo,
-            )
+        change_photo_btn = make_photo_picker_button(
+            "Upload & Auto-Crop Photo",
+            ft.Icons.CAMERA_ALT_OUTLINED,
+            for_avatar=True,
+            height=38,
+        )
 
-        # Stats row
         stats = ft.Row(
             [
                 ft.Container(
@@ -2068,107 +2833,12 @@ async def main(page: ft.Page):
             spacing=8,
         )
 
-        # Profile fields
         uname = field("Display Name", value=profile["username"])
         loc = field("Location", value=profile["location"])
         bio = field(
             "Bio", value=profile["bio"], multiline=True, min_lines=2, max_lines=3
         )
         profile_err = ft.Text("", size=12, color=ACCENT, visible=False)
-
-        # Gmail Connection section
-        gmail_input = field("Gmail Address", "yourname@gmail.com", value=profile["email"])
-        gmail_pw = field(
-            "Account Password",
-            "Create or enter password (min 6 chars)",
-            password=True,
-            can_reveal_password=True,
-        )
-        gmail_msg = ft.Text("", size=12, color=MUTED, visible=False)
-
-        async def start_google_oauth(e):
-            if not GoogleOAuthProvider or not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
-                gmail_msg.value = (
-                    "Use direct Gmail connect below (or set GOOGLE_CLIENT_ID & "
-                    "GOOGLE_CLIENT_SECRET on Render for 1-click Google OAuth)."
-                )
-                gmail_msg.color = MUTED
-                gmail_msg.visible = True
-                page.update()
-                return
-            provider = GoogleOAuthProvider(
-                client_id=GOOGLE_CLIENT_ID,
-                client_secret=GOOGLE_CLIENT_SECRET,
-                redirect_url=f"{PUBLIC_APP_URL}/oauth_callback",
-            )
-            page.pop_dialog()
-            await page.login(provider)
-
-        async def connect_gmail_direct(e):
-            raw_email = (gmail_input.value or "").strip().lower()
-            raw_pw = gmail_pw.value or ""
-            if not _is_valid_gmail(raw_email):
-                gmail_msg.value = "Please enter a valid @gmail.com address."
-                gmail_msg.color = ACCENT
-                gmail_msg.visible = True
-                gmail_msg.update()
-                return
-            if len(raw_pw) < 6:
-                gmail_msg.value = "Password must be at least 6 characters."
-                gmail_msg.color = ACCENT
-                gmail_msg.visible = True
-                gmail_msg.update()
-                return
-
-            existing = ACCOUNTS.get(raw_email)
-            if existing and existing.get("pw_hash"):
-                _, check_hash = _hash_password(raw_pw, existing.get("salt"))
-                if not hmac.compare_digest(check_hash, existing["pw_hash"]):
-                    gmail_msg.value = "Incorrect password for this Gmail account."
-                    gmail_msg.color = ACCENT
-                    gmail_msg.visible = True
-                    gmail_msg.update()
-                    return
-                apply_account_to_session(raw_email)
-            else:
-                # Register & connect new Gmail account
-                salt, pw_hash = _hash_password(raw_pw)
-                chosen_name = (uname.value or "").strip()
-                if not chosen_name or chosen_name.lower() == "you":
-                    chosen_name = raw_email.split("@")[0]
-                auto_avatar = profile["avatar_src"] or fetch_gravatar_avatar(raw_email)
-                ACCOUNTS[raw_email] = {
-                    "email": raw_email,
-                    "username": chosen_name,
-                    "location": (loc.value or "").strip() or "Davao City",
-                    "bio": (bio.value or "").strip() or "Component hunter & builder",
-                    "avatar_src": auto_avatar,
-                    "salt": salt,
-                    "pw_hash": pw_hash,
-                }
-                # Best-effort sync with Supabase Auth if enabled
-                if supabase:
-                    try:
-                        supabase.auth.sign_up({"email": raw_email, "password": raw_pw})
-                    except Exception:
-                        pass
-                save_accounts_async()
-                apply_account_to_session(raw_email)
-
-            await persist_client_session()
-            refresh_header_identity()
-            render_feed()
-            page.pop_dialog()
-            page.update()
-            broadcast_sync()
-
-        async def disconnect_gmail(e):
-            profile["email"] = ""
-            await persist_client_session()
-            refresh_header_identity()
-            render_feed()
-            page.pop_dialog()
-            page.update()
 
         async def save_profile(e):
             name = (uname.value or "").strip()
@@ -2179,10 +2849,13 @@ async def main(page: ft.Page):
                 )
                 profile_err.update()
                 return
+            set_save_loading(True, "Saving profile...")
+            page.update()
+
             profile["username"] = name
             profile["location"] = (loc.value or "").strip()
             profile["bio"] = (bio.value or "").strip()
-            sync_profile_to_account()
+            await asyncio.to_thread(sync_profile_to_account)
             await persist_client_session()
             refresh_header_identity()
             render_feed()
@@ -2190,88 +2863,64 @@ async def main(page: ft.Page):
             page.update()
             broadcast_sync()
 
-        if profile["email"]:
-            gmail_section = ft.Container(
-                bgcolor=SURFACE,
-                border_radius=14,
-                padding=pad(14, 12, 14, 12),
-                content=ft.Column(
-                    [
-                        ft.Row(
-                            [
-                                ft.Icon(
-                                    ft.Icons.VERIFIED_ROUNDED,
-                                    color=GMAIL_BLUE,
-                                    size=20,
-                                ),
-                                ft.Column(
-                                    [
-                                        ft.Text(
-                                            "Gmail Account Connected",
-                                            size=13,
-                                            weight=ft.FontWeight.W_700,
-                                            color=TEXT,
-                                        ),
-                                        ft.Text(
-                                            profile["email"], size=12, color=MUTED
-                                        ),
-                                    ],
-                                    spacing=1,
-                                    expand=True,
-                                ),
-                                ft.TextButton(
-                                    "Sign Out",
-                                    on_click=disconnect_gmail,
-                                ),
-                            ],
-                            spacing=10,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        )
-                    ],
-                    spacing=6,
-                ),
-            )
-        else:
-            gmail_controls: list[ft.Control] = [
-                ft.Row(
-                    [
-                        ft.Icon(ft.Icons.MAIL_OUTLINE, color=GMAIL_BLUE, size=20),
-                        ft.Text(
-                            "Connect Gmail Account",
-                            size=14,
-                            weight=ft.FontWeight.W_700,
-                            color=TEXT,
-                        ),
-                    ],
-                    spacing=8,
-                ),
-                gmail_input,
-                gmail_pw,
-                gmail_msg,
-                pill_btn(
-                    "Sign In / Connect Gmail",
-                    connect_gmail_direct,
-                    bgcolor=GMAIL_BLUE,
-                    text_color=TEXT,
-                    icon=ft.Icons.LOGIN_ROUNDED,
-                ),
-            ]
-            if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
-                gmail_controls.insert(
-                    1,
-                    pill_btn(
-                        "Continue with Google OAuth",
-                        start_google_oauth,
-                        bgcolor=TEXT,
-                        text_color=ON_ACCENT,
-                        icon=ft.Icons.ACCOUNT_CIRCLE_OUTLINED,
+        async def sign_out(e):
+            reset_to_guest_session()
+            await persist_client_session()
+            refresh_header_identity()
+            render_feed()
+            page.pop_dialog()
+            page.update()
+
+        def switch_account(e):
+            page.pop_dialog()
+            open_auth_sheet("signin")
+
+        save_btn, set_save_loading = loading_pill_btn(
+            "Save Profile",
+            save_profile,
+            loading_label="Saving changes...",
+        )
+
+        account_badge = ft.Container(
+            bgcolor=SURFACE,
+            border_radius=12,
+            padding=pad(12, 10, 12, 10),
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.VERIFIED_ROUNDED, color=GMAIL_BLUE, size=20),
+                    ft.Column(
+                        [
+                            ft.Text(
+                                profile["email"],
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                                color=TEXT,
+                            ),
+                            ft.Text("Individual Gmail Account", size=11, color=MUTED),
+                        ],
+                        spacing=1,
+                        expand=True,
                     ),
+                    ft.TextButton("Switch", on_click=switch_account),
+                    ft.TextButton("Sign Out", on_click=sign_out),
+                ],
+                spacing=4,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+
+        extra_footer: list[ft.Control] = []
+        if os.path.exists(BUNDLED_APK_DST):
+            extra_footer.append(
+                ft.Button(
+                    content="Download Updated Android App (.apk v1.3)",
+                    icon=ft.Icons.ANDROID_ROUNDED,
+                    bgcolor=SURFACE,
+                    color=BADGE_BG,
+                    icon_color=BADGE_BG,
+                    height=38,
+                    url=f"{PUBLIC_APP_URL}/component-locator.apk",
                 )
-            gmail_section = ft.Container(
-                bgcolor=NAV_BORDER,
-                border_radius=14,
-                padding=pad(12, 12, 12, 12),
-                content=ft.Column(gmail_controls, spacing=8),
             )
 
         header = ft.Row(
@@ -2285,32 +2934,32 @@ async def main(page: ft.Page):
                             weight=ft.FontWeight.W_700,
                             color=TEXT,
                         ),
-                        ft.Text(
-                            profile["email"]
-                            or (profile["location"] or "Guest · Not connected"),
-                            size=12,
-                            color=GMAIL_BLUE if profile["email"] else MUTED,
-                        ),
                         change_photo_btn,
                     ],
-                    spacing=4,
+                    spacing=6,
                     expand=True,
                 ),
             ],
             spacing=12,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
+
         show_sheet(
             header,
             [
-                avatar_status,
-                gmail_section,
+                ft.Row(
+                    [av_spinner, avatar_status],
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                account_badge,
                 stats,
                 uname,
                 loc,
                 bio,
                 profile_err,
-                pill_btn("Save Profile", save_profile),
+                save_btn,
+                *extra_footer,
             ],
         )
 
@@ -2324,18 +2973,18 @@ async def main(page: ft.Page):
                 [
                     build_header(
                         on_search=on_search,
-                        on_profile=open_profile,
+                        on_profile=open_account_entry,
                         search_ref=search_ref,
                         avatar_holder=header_avatar_slot,
                     ),
-                    gmail_bar_slot,
+                    account_bar_slot,
                     feed,
                     build_nav(
                         on_home=go_home,
                         on_search=focus_search,
                         on_create=open_create_post,
                         on_notifications=open_notifications,
-                        on_profile=open_profile,
+                        on_profile=open_account_entry,
                     ),
                 ],
                 spacing=0,
@@ -2344,20 +2993,9 @@ async def main(page: ft.Page):
         )
     )
 
-    # Restore saved Gmail session or guest profile after services are mounted on client
+    # Restore saved individual Gmail account session after services are mounted
     try:
         restored = False
-        saved_guest = await prefs.get("cl_guest_profile")
-        if isinstance(saved_guest, str) and saved_guest:
-            g_obj = json.loads(saved_guest)
-            if isinstance(g_obj, dict):
-                profile["username"] = g_obj.get("username") or profile["username"]
-                profile["location"] = g_obj.get("location") or profile["location"]
-                profile["bio"] = g_obj.get("bio") or profile["bio"]
-                if g_obj.get("avatar_src"):
-                    profile["avatar_src"] = resolve_media_src(g_obj["avatar_src"])
-                restored = True
-
         saved_token = await prefs.get("cl_gmail_session")
         verified_email = _verify_session_token(
             saved_token if isinstance(saved_token, str) else None
@@ -2365,6 +3003,13 @@ async def main(page: ft.Page):
         if verified_email and verified_email in ACCOUNTS:
             apply_account_to_session(verified_email)
             restored = True
+        else:
+            raw_likes = await prefs.get("cl_guest_likes")
+            if isinstance(raw_likes, str) and raw_likes:
+                for pid in json.loads(raw_likes):
+                    if isinstance(pid, str):
+                        liked_ids.add(pid)
+                restored = True
 
         if restored:
             refresh_header_identity()
