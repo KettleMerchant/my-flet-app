@@ -28,3 +28,5 @@ build/
 
 cloudflared.exe
 uploads/
+posts_data.json
+posts_data.json.tmp
