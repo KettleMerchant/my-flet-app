@@ -1343,7 +1343,6 @@ async def main(page: ft.Page):
     _attach_service(page, prefs)
 
     header_avatar_slot = ft.Container()
-    account_bar_slot = ft.Container()
 
     def open_account_entry(e=None):
         if profile["email"]:
@@ -1361,86 +1360,6 @@ async def main(page: ft.Page):
             name=profile["username"],
             border_color=GMAIL_BLUE if is_connected else ACCENT,
         )
-        if is_connected:
-            account_bar_slot.content = ft.Container(
-                padding=pad(16, 0, 16, 8),
-                content=ft.Container(
-                    bgcolor=SURFACE,
-                    border_radius=12,
-                    padding=pad(12, 7, 12, 7),
-                    ink=True,
-                    on_click=open_profile_settings,
-                    content=ft.Row(
-                        [
-                            ft.Icon(
-                                ft.Icons.VERIFIED_ROUNDED, color=GMAIL_BLUE, size=16
-                            ),
-                            ft.Text(
-                                f'{profile["username"]} · {profile["email"]}',
-                                size=12,
-                                color=TEXT_BODY,
-                                expand=True,
-                            ),
-                            ft.Text(
-                                "Account",
-                                size=12,
-                                weight=ft.FontWeight.W_600,
-                                color=ACCENT,
-                            ),
-                        ],
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                ),
-            )
-        else:
-            account_bar_slot.content = ft.Container(
-                padding=pad(16, 0, 16, 8),
-                content=ft.Container(
-                    bgcolor=SURFACE,
-                    border_radius=12,
-                    padding=pad(12, 8, 12, 8),
-                    content=ft.Row(
-                        [
-                            ft.Icon(ft.Icons.ACCOUNT_CIRCLE_OUTLINED, color=GMAIL_BLUE, size=18),
-                            ft.Text(
-                                "Guest Mode",
-                                size=12,
-                                color=MUTED,
-                                expand=True,
-                            ),
-                            ft.Container(
-                                bgcolor=NAV_BORDER,
-                                border_radius=10,
-                                padding=pad(10, 5, 10, 5),
-                                ink=True,
-                                on_click=lambda e: open_auth_sheet("signin"),
-                                content=ft.Text(
-                                    "Sign In",
-                                    size=12,
-                                    weight=ft.FontWeight.W_600,
-                                    color=TEXT,
-                                ),
-                            ),
-                            ft.Container(
-                                bgcolor=GMAIL_BLUE,
-                                border_radius=10,
-                                padding=pad(10, 5, 10, 5),
-                                ink=True,
-                                on_click=lambda e: open_auth_sheet("signup"),
-                                content=ft.Text(
-                                    "Create Account",
-                                    size=12,
-                                    weight=ft.FontWeight.W_700,
-                                    color=TEXT,
-                                ),
-                            ),
-                        ],
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                ),
-            )
 
     def sync_profile_to_account():
         email = (profile["email"] or "").strip().lower()
@@ -3111,22 +3030,9 @@ async def main(page: ft.Page):
             padding=pad(4, 4, 4, 4),
             content=ft.Row([tab_signin_btn, tab_signup_btn], spacing=6),
         )
-        apk_hint: list[ft.Control] = []
-        if os.path.exists(BUNDLED_APK_DST):
-            apk_hint.append(
-                ft.Button(
-                    content="Download Updated Android App (.apk v1.4)",
-                    icon=ft.Icons.ANDROID_ROUNDED,
-                    bgcolor=SURFACE,
-                    color=BADGE_BG,
-                    icon_color=BADGE_BG,
-                    height=38,
-                    url=f"{PUBLIC_APP_URL}/component-locator.apk",
-                )
-            )
         show_sheet(
             "Gmail Account",
-            [tabs_bar, *extra_oauth, body_holder, *apk_hint],
+            [tabs_bar, *extra_oauth, body_holder],
             spacing=12,
         )
 
@@ -3153,10 +3059,16 @@ async def main(page: ft.Page):
             width=15, height=15, stroke_width=2.2, color=ACCENT, visible=False
         )
         avatar_status = ft.Text(
-            "Photos are automatically center-cropped to 1:1 square",
+            "",
             size=12,
             color=MUTED,
             expand=True,
+        )
+        av_status_row = ft.Row(
+            [av_spinner, avatar_status],
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            visible=False,
         )
 
         def on_av_progress(msg: str):
@@ -3165,6 +3077,7 @@ async def main(page: ft.Page):
                 or msg.startswith("Auto-cropping")
                 or msg.startswith("Optimizing")
             )
+            av_status_row.visible = True
             av_spinner.visible = is_busy
             avatar_status.value = msg
             avatar_status.color = MUTED
@@ -3175,6 +3088,7 @@ async def main(page: ft.Page):
 
         def on_av_done(same_origin_src: str, raw_bytes: bytes | None, msg: str):
             av_spinner.visible = False
+            av_status_row.visible = False
             profile["avatar_src"] = same_origin_src
             sync_profile_to_account()
             sheet_avatar_holder.content = avatar(
@@ -3183,8 +3097,6 @@ async def main(page: ft.Page):
                 name=profile["username"],
                 border_color=GMAIL_BLUE if profile["email"] else ACCENT,
             )
-            avatar_status.value = msg
-            avatar_status.color = BADGE_BG
             refresh_header_identity()
             render_feed()
             page.run_task(_save_avatar_session)
@@ -3193,6 +3105,7 @@ async def main(page: ft.Page):
 
         def on_av_error(msg: str):
             av_spinner.visible = False
+            av_status_row.visible = True
             avatar_status.value = msg
             avatar_status.color = ACCENT
             page.update()
@@ -3314,20 +3227,6 @@ async def main(page: ft.Page):
             ),
         )
 
-        extra_footer: list[ft.Control] = []
-        if os.path.exists(BUNDLED_APK_DST):
-            extra_footer.append(
-                ft.Button(
-                    content="Download Updated Android App (.apk v1.4)",
-                    icon=ft.Icons.ANDROID_ROUNDED,
-                    bgcolor=SURFACE,
-                    color=BADGE_BG,
-                    icon_color=BADGE_BG,
-                    height=38,
-                    url=f"{PUBLIC_APP_URL}/component-locator.apk",
-                )
-            )
-
         header = ft.Row(
             [
                 sheet_avatar_holder,
@@ -3349,40 +3248,10 @@ async def main(page: ft.Page):
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
-        cloud_sync_chip = ft.Container(
-            bgcolor=SURFACE,
-            border_radius=10,
-            padding=pad(10, 7, 10, 7),
-            content=ft.Row(
-                [
-                    ft.Icon(
-                        ft.Icons.CLOUD_DONE_OUTLINED
-                        if CLOUD_SYNC_STATE["ok"]
-                        else ft.Icons.CLOUD_OFF_OUTLINED,
-                        color=BADGE_BG if CLOUD_SYNC_STATE["ok"] else ACCENT,
-                        size=16,
-                    ),
-                    ft.Text(
-                        f'{CLOUD_SYNC_STATE["detail"]} · {len(POSTS)} posts · {len(ACCOUNTS)} accounts',
-                        size=11,
-                        color=MUTED,
-                        expand=True,
-                    ),
-                ],
-                spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-        )
-
         show_sheet(
             header,
             [
-                ft.Row(
-                    [av_spinner, avatar_status],
-                    spacing=8,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                cloud_sync_chip,
+                av_status_row,
                 account_badge,
                 stats,
                 uname,
@@ -3390,7 +3259,6 @@ async def main(page: ft.Page):
                 bio,
                 profile_err,
                 save_btn,
-                *extra_footer,
             ],
         )
 
@@ -3408,7 +3276,6 @@ async def main(page: ft.Page):
                         search_ref=search_ref,
                         avatar_holder=header_avatar_slot,
                     ),
-                    account_bar_slot,
                     feed,
                     build_nav(
                         on_home=go_home,
