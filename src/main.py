@@ -1001,10 +1001,14 @@ def loading_pill_btn(
     async def _wrapped_click(e):
         if busy["active"]:
             return
-        if asyncio.iscoroutinefunction(on_click):
-            await on_click(e)
-        elif on_click:
-            on_click(e)
+        try:
+            if asyncio.iscoroutinefunction(on_click):
+                await on_click(e)
+            elif on_click:
+                on_click(e)
+        except Exception as ex:
+            print(f"[ui] button handler warning: {ex}", flush=True)
+            set_loading(False)
 
     btn = ft.Container(
         height=44,
@@ -1620,16 +1624,21 @@ async def main(page: ft.Page):
         cb = binding.get("on_progress")
         if cb:
             cb(f"Uploading {selected.name}...")
-        upload_url = page.get_upload_url(selected.name, expires=300)
-        await picker.upload(
-            [
-                ft.FilePickerUploadFile(
-                    id=selected.id,
-                    name=selected.name,
-                    upload_url=upload_url,
-                )
-            ]
-        )
+        try:
+            upload_url = page.get_upload_url(selected.name, expires=300)
+            await picker.upload(
+                [
+                    ft.FilePickerUploadFile(
+                        id=selected.id,
+                        name=selected.name,
+                        upload_url=upload_url,
+                    )
+                ]
+            )
+        except Exception as ex:
+            err_cb = binding.get("on_error")
+            if err_cb:
+                err_cb(f"Upload failed: {ex}")
 
     async def on_post_files_picked(e: ft.FilePickerResultEvent):
         await _handle_picked_files(
@@ -1653,22 +1662,32 @@ async def main(page: ft.Page):
     _attach_service(page, avatar_picker)
 
     async def fallback_pick_post_photo(e):
-        files = await post_picker.pick_files(
-            allow_multiple=False,
-            file_type=ft.FilePickerFileType.IMAGE,
-            with_data=False,
-            cancel_upload_on_window_blur=False,
-        )
-        await _handle_picked_files(files, post_picker, False, post_upload_cb)
+        try:
+            files = await post_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.IMAGE,
+                with_data=False,
+                cancel_upload_on_window_blur=False,
+            )
+            await _handle_picked_files(files, post_picker, False, post_upload_cb)
+        except Exception as ex:
+            err_cb = post_upload_cb.get("on_error")
+            if err_cb:
+                err_cb(f"Photo picker unavailable: {ex}")
 
     async def fallback_pick_avatar_photo(e):
-        files = await avatar_picker.pick_files(
-            allow_multiple=False,
-            file_type=ft.FilePickerFileType.IMAGE,
-            with_data=False,
-            cancel_upload_on_window_blur=False,
-        )
-        await _handle_picked_files(files, avatar_picker, True, avatar_upload_cb)
+        try:
+            files = await avatar_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.IMAGE,
+                with_data=False,
+                cancel_upload_on_window_blur=False,
+            )
+            await _handle_picked_files(files, avatar_picker, True, avatar_upload_cb)
+        except Exception as ex:
+            err_cb = avatar_upload_cb.get("on_error")
+            if err_cb:
+                err_cb(f"Photo picker unavailable: {ex}")
 
     def make_photo_picker_button(label: str, icon, for_avatar: bool, height: int = 42):
         target_picker = avatar_picker if for_avatar else post_picker
@@ -2288,7 +2307,10 @@ async def main(page: ft.Page):
 
     async def focus_search(e):
         if search_ref.current:
-            await search_ref.current.focus()
+            try:
+                await asyncio.wait_for(search_ref.current.focus(), timeout=3.0)
+            except Exception:
+                pass
 
     def open_notifications(e):
         my_email = (profile["email"] or "").lower()
@@ -2875,13 +2897,17 @@ async def main(page: ft.Page):
             async def start_oauth(e):
                 set_oauth_loading(True, "Opening Google Sign-In...")
                 page.update()
-                provider = GoogleOAuthProvider(
-                    client_id=GOOGLE_CLIENT_ID,
-                    client_secret=GOOGLE_CLIENT_SECRET,
-                    redirect_url=f"{PUBLIC_APP_URL}/oauth_callback",
-                )
-                page.pop_dialog()
-                await page.login(provider)
+                try:
+                    provider = GoogleOAuthProvider(
+                        client_id=GOOGLE_CLIENT_ID,
+                        client_secret=GOOGLE_CLIENT_SECRET,
+                        redirect_url=f"{PUBLIC_APP_URL}/oauth_callback",
+                    )
+                    page.pop_dialog()
+                    await page.login(provider)
+                except Exception as ex:
+                    print(f"[auth] OAuth launch warning: {ex}", flush=True)
+                    set_oauth_loading(False)
 
             oauth_btn, set_oauth_loading = loading_pill_btn(
                 "Continue with Google OAuth",
