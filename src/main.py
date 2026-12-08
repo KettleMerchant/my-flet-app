@@ -38,23 +38,22 @@ import flet as ft
 try:
     from PIL import Image as PilImage, ImageOps as PilImageOps
 except ImportError:
-    PilImage = None  # type: ignore
-    PilImageOps = None  # type: ignore
+    PilImage = None
+    PilImageOps = None
 
 try:
     from flet.auth.providers import GoogleOAuthProvider
 except ImportError:
-    GoogleOAuthProvider = None  # type: ignore
+    GoogleOAuthProvider = None
 
 try:
-    from supabase import create_client, Client
+    from supabase import create_client
 except ImportError:
     create_client = None
-    Client = object  # type: ignore
 
 SECRET_KEY = os.environ.setdefault("FLET_SECRET_KEY", "test-tunnel-secret-key-2026")
 
-# ---------- Paths & Cloud Storage ----------
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMP_UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
 ASSETS_SRC_FOLDER = os.path.join(BASE_DIR, "assets")
@@ -63,7 +62,7 @@ LOCAL_POSTS_FILE = os.path.join(BASE_DIR, "posts_data.json")
 LOCAL_ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts_data.json")
 LOCAL_NOTIFS_FILE = os.path.join(BASE_DIR, "notifs_data.json")
 
-# Expose bundled latest Android APK via same-origin static folder if present
+
 BUNDLED_APK_SRC = os.path.join(ASSETS_SRC_FOLDER, "component-locator.apk")
 BUNDLED_APK_DST = os.path.join(TEMP_UPLOAD_FOLDER, "component-locator.apk")
 if os.path.exists(BUNDLED_APK_SRC):
@@ -97,7 +96,7 @@ if create_client and SUPABASE_URL and SUPABASE_KEY:
     except Exception as ex:
         print(f"[supabase] client init failed: {ex}", flush=True)
 
-# ---------- Keep-alive (prevents Render free tier from sleeping) ----------
+
 KEEP_ALIVE_URL = os.environ.get("KEEP_ALIVE_URL") or os.environ.get(
     "RENDER_EXTERNAL_URL", ""
 )
@@ -131,7 +130,6 @@ def start_keep_alive():
     )
 
 
-# ---------- Theme ----------
 ACCENT = "#FF4D5E"
 ON_ACCENT = "#071014"
 BG = "#0B0D12"
@@ -162,6 +160,7 @@ CLOUD_SYNC_STATE = {
 }
 _STORE_LOCK = threading.Lock()
 _MEDIA_LOCK = threading.Lock()
+_MEDIA_CACHE: dict[str, str] = {}
 
 
 def _attach_service(page: ft.Page, svc) -> None:
@@ -177,7 +176,6 @@ def _attach_service(page: ft.Page, svc) -> None:
         page.services.append(svc)
 
 
-# ---------- Auto-Crop & Image Processing (Pillow) ----------
 def auto_crop_avatar_bytes(raw_bytes: bytes, size: int = 256) -> tuple[bytes, str]:
     """
     Auto-orient (EXIF) and smart center-crop any uploaded profile picture into a
@@ -239,7 +237,6 @@ def normalize_post_image_bytes(
         return raw_bytes, original_name
 
 
-# ---------- Same-Origin Media Engine (fixes COEP / cross-origin image blocks) ----------
 def _guess_ext(filename_or_url: str, content_type: str = "") -> str:
     clean_path = urllib.parse.urlparse(filename_or_url).path
     _, ext = os.path.splitext(clean_path)
@@ -362,6 +359,7 @@ def store_image_bytes(
     local_path = os.path.join(TEMP_UPLOAD_FOLDER, storage_key)
     with open(local_path, "wb") as f:
         f.write(processed_bytes)
+    _MEDIA_CACHE[storage_key] = f"/{storage_key}"
     _upload_media_to_supabase_sync(local_path, storage_key, content_type)
     return f"/{storage_key}", processed_bytes
 
@@ -426,6 +424,8 @@ def cache_external_image(url: str, is_avatar: bool = False) -> str | None:
             local_path = os.path.join(TEMP_UPLOAD_FOLDER, filename)
             with open(local_path, "wb") as f:
                 f.write(data)
+            _MEDIA_CACHE[f"ext:{is_avatar}:{url}"] = f"/{filename}"
+            _MEDIA_CACHE[filename] = f"/{filename}"
             _upload_media_to_supabase_async(
                 local_path, filename, ctype or "image/jpeg"
             )
@@ -443,13 +443,22 @@ def resolve_media_src(src: str | None, is_avatar: bool = False) -> str | None:
         return None
 
     if s.startswith("http://") or s.startswith("https://"):
-        return cache_external_image(s, is_avatar=is_avatar)
+        ext_cache_key = f"ext:{is_avatar}:{s}"
+        if ext_cache_key in _MEDIA_CACHE:
+            return _MEDIA_CACHE[ext_cache_key]
+        resolved_ext = cache_external_image(s, is_avatar=is_avatar)
+        if resolved_ext:
+            _MEDIA_CACHE[ext_cache_key] = resolved_ext
+        return resolved_ext
 
     key = os.path.basename(s.lstrip("/"))
     if not key:
         return None
+    if key in _MEDIA_CACHE:
+        return _MEDIA_CACHE[key]
     local_path = os.path.join(TEMP_UPLOAD_FOLDER, key)
     if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+        _MEDIA_CACHE[key] = f"/{key}"
         return f"/{key}"
 
     if supabase:
@@ -458,6 +467,7 @@ def resolve_media_src(src: str | None, is_avatar: bool = False) -> str | None:
             try:
                 with open(local_path, "wb") as f:
                     f.write(data)
+                _MEDIA_CACHE[key] = f"/{key}"
                 return f"/{key}"
             except OSError as ex:
                 print(f"[media] cache write failed for {key}: {ex}", flush=True)
@@ -474,7 +484,6 @@ def fetch_gravatar_avatar(email: str) -> str | None:
     return cache_external_image(grav_url, is_avatar=True)
 
 
-# ---------- Account & Session Security Helpers ----------
 def _hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
     salt_hex = salt or secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac(
@@ -508,7 +517,6 @@ def _is_valid_gmail(email: str) -> bool:
     return bool(re.match(r"^[a-z0-9._%+-]+@(gmail\.com|googlemail\.com)$", e))
 
 
-# ---------- Persistence (Posts, Individual Gmail Accounts & Notifications) ----------
 def _pick_newer_state(current, candidate):
     if not isinstance(candidate, dict):
         return current
@@ -524,10 +532,18 @@ def _download_json_from_supabase(primary_obj: str, snap_dir: str):
     if not supabase:
         return None
 
-    jpeg_alias = os.path.splitext(primary_obj)[0] + ".jpg"
-    for obj_key in (primary_obj, jpeg_alias):
+    try:
+        data = _download_storage_bytes(primary_obj)
+        if data:
+            parsed = json.loads(data.decode("utf-8"))
+            loaded = _pick_newer_state(loaded, parsed)
+    except Exception:
+        pass
+
+    if loaded is None:
+        jpeg_alias = os.path.splitext(primary_obj)[0] + ".jpg"
         try:
-            data = _download_storage_bytes(obj_key)
+            data = _download_storage_bytes(jpeg_alias)
             if data:
                 parsed = json.loads(data.decode("utf-8"))
                 loaded = _pick_newer_state(loaded, parsed)
@@ -851,7 +867,6 @@ def lookup_author_avatar(post_or_comment: dict) -> str | None:
     return None
 
 
-# ---------- UI helpers ----------
 def pad(left=0, top=0, right=0, bottom=0):
     return ft.Padding(left=left, top=top, right=right, bottom=bottom)
 
@@ -1032,7 +1047,6 @@ def loading_pill_btn(
     return btn, set_loading
 
 
-# ---------- Header & Navigation ----------
 def build_header(
     on_search=None,
     on_profile=None,
@@ -1106,7 +1120,6 @@ def build_nav(
     )
 
 
-# ---------- Post card ----------
 def build_post(
     post,
     liked_ids: set[str],
@@ -1352,7 +1365,6 @@ def build_post(
     return ft.Column([header, image_block, details, actions], spacing=12)
 
 
-# ---------- App ----------
 async def main(page: ft.Page):
     page.title = "Component Locator"
     page.theme_mode = ft.ThemeMode.DARK
@@ -1372,7 +1384,7 @@ async def main(page: ft.Page):
     search_query = {"value": ""}
     search_ref = ft.Ref[ft.TextField]()
 
-    # Persistent browser/APK session storage (safely attached across Flet 1.1.2-1.1.4+)
+
     prefs = ft.SharedPreferences()
     _attach_service(page, prefs)
 
@@ -1532,7 +1544,7 @@ async def main(page: ft.Page):
         profile["avatar_src"] = None
         liked_ids.clear()
 
-    # ---------- Dedicated File Pickers (1. Post Image, 2. Auto-Cropped Profile Avatar) ----------
+
     post_upload_cb = {"on_progress": None, "on_done": None, "on_error": None}
     avatar_upload_cb = {"on_progress": None, "on_done": None, "on_error": None}
 
@@ -1718,7 +1730,7 @@ async def main(page: ft.Page):
             on_click=fallback_fn,
         )
 
-    # ---------- Google OAuth 2.0 callback handler ----------
+
     async def on_oauth_login(e):
         if getattr(e, "error", ""):
             return
@@ -1826,7 +1838,7 @@ async def main(page: ft.Page):
                 )
         broadcast_sync()
 
-    # ---------- View Any User's Individual Public Profile ----------
+
     def open_user_public_profile(post):
         author_email = (post.get("author_email") or "").strip().lower()
         if author_email and author_email == (profile["email"] or "").lower():
@@ -2584,7 +2596,7 @@ async def main(page: ft.Page):
         )
         show_sheet("Notifications", [tabs_bar, list_view], spacing=12)
 
-    # ---------- Create Post Sheet (with photo upload spinner & Post spinner) ----------
+
     def open_create_post(e):
         draft_media = {"src": None, "busy": False}
         desc = field(
@@ -2829,7 +2841,7 @@ async def main(page: ft.Page):
             ],
         )
 
-    # ---------- Dedicated Individual Account Sign-In / Create-Account Sheet ----------
+
     def open_auth_sheet(initial_mode: str = "signin"):
         mode_state = {"mode": initial_mode}
         signup_avatar = {"src": None, "bytes": None, "busy": False}
@@ -2837,7 +2849,7 @@ async def main(page: ft.Page):
         tab_signin_btn = ft.Container(expand=True, height=38, border_radius=10, alignment=CENTER, ink=True)
         tab_signup_btn = ft.Container(expand=True, height=38, border_radius=10, alignment=CENTER, ink=True)
 
-        # Sign-In fields
+
         si_email = field("Gmail Address", "yourname@gmail.com")
         si_pw = field(
             "Password",
@@ -2847,7 +2859,7 @@ async def main(page: ft.Page):
         )
         si_err = ft.Text("", size=12, color=ACCENT, visible=False)
 
-        # Create-Account fields + Auto-Cropped Profile Picture Picker
+
         su_avatar_preview = ft.Container(
             content=avatar(64, icon=ft.Icons.ADD_A_PHOTO_OUTLINED, border_color=GMAIL_BLUE)
         )
@@ -2998,11 +3010,6 @@ async def main(page: ft.Page):
             def _create_account_bg():
                 salt, pw_hash = _hash_password(raw_pw)
                 av_src = signup_avatar["src"] or fetch_gravatar_avatar(raw_email)
-                if supabase:
-                    try:
-                        supabase.auth.sign_up({"email": raw_email, "password": raw_pw})
-                    except Exception:
-                        pass
                 return salt, pw_hash, av_src
 
             salt, pw_hash, final_av = await asyncio.to_thread(_create_account_bg)
@@ -3169,7 +3176,7 @@ async def main(page: ft.Page):
             spacing=12,
         )
 
-    # ---------- Signed-In Profile Settings & Auto-Cropped PFP Sheet ----------
+
     def open_profile_settings(e=None):
         mine = [
             p
@@ -3463,7 +3470,7 @@ async def main(page: ft.Page):
         )
     )
 
-    # Restore saved individual Gmail account session after services are mounted
+
     try:
         restored = False
         saved_token = await prefs.get("cl_gmail_session")

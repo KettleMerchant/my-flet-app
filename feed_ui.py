@@ -13,7 +13,7 @@ SRC_DIR = os.path.join(ROOT_DIR, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from main import *  # noqa: F401,F403
+from main import *
 import flet as ft
 from main import TEMP_UPLOAD_FOLDER, main
 
