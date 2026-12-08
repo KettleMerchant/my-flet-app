@@ -51,6 +51,20 @@ if os.path.exists(BUNDLED_APK_SRC):
     except OSError:
         pass
 
+DOWNLOAD_PAGE_SRC = os.path.join(ASSETS_SRC_FOLDER, "download.html")
+if os.path.exists(DOWNLOAD_PAGE_SRC):
+    try:
+        shutil.copyfile(
+            DOWNLOAD_PAGE_SRC, os.path.join(TEMP_UPLOAD_FOLDER, "download.html")
+        )
+        download_dir = os.path.join(TEMP_UPLOAD_FOLDER, "download")
+        os.makedirs(download_dir, exist_ok=True)
+        shutil.copyfile(
+            DOWNLOAD_PAGE_SRC, os.path.join(download_dir, "index.html")
+        )
+    except OSError:
+        pass
+
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 BUCKET_NAME = "uploads"
