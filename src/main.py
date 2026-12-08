@@ -61,6 +61,7 @@ ASSETS_SRC_FOLDER = os.path.join(BASE_DIR, "assets")
 os.makedirs(TEMP_UPLOAD_FOLDER, exist_ok=True)
 LOCAL_POSTS_FILE = os.path.join(BASE_DIR, "posts_data.json")
 LOCAL_ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts_data.json")
+LOCAL_NOTIFS_FILE = os.path.join(BASE_DIR, "notifs_data.json")
 
 # Expose bundled latest Android APK via same-origin static folder if present
 BUNDLED_APK_SRC = os.path.join(ASSETS_SRC_FOLDER, "component-locator.apk")
@@ -78,6 +79,8 @@ REMOTE_POSTS_OBJECT = "_feed_posts.json"
 REMOTE_SNAPSHOT_DIR = "_feed_snapshots"
 REMOTE_ACCOUNTS_OBJECT = "_user_accounts.json"
 REMOTE_ACCOUNTS_SNAPSHOT_DIR = "_account_snapshots"
+REMOTE_NOTIFS_OBJECT = "_feed_notifs.json"
+REMOTE_NOTIFS_SNAPSHOT_DIR = "_notif_snapshots"
 
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
@@ -148,6 +151,15 @@ CENTER = ft.Alignment(0, 0)
 POSTS: list[dict] = []
 ACCOUNTS: dict[str, dict] = {}
 NOTIFICATIONS: list[dict] = []
+CLOUD_SYNC_STATE = {
+    "connected": bool(supabase),
+    "ok": bool(supabase),
+    "detail": (
+        "Connected to Supabase Cloud"
+        if supabase
+        else "Local mode (no Supabase env)"
+    ),
+}
 _STORE_LOCK = threading.Lock()
 _MEDIA_LOCK = threading.Lock()
 
@@ -246,35 +258,84 @@ def _guess_ext(filename_or_url: str, content_type: str = "") -> str:
     return mapping.get(ct, ".jpg")
 
 
-def _upload_media_to_supabase_async(
-    local_path: str, storage_key: str, content_type: str
-):
-    if not supabase or not os.path.exists(local_path):
-        return
+def _download_storage_bytes(storage_key: str) -> bytes | None:
+    """
+    Download an object from Supabase Storage using both the authenticated SDK
+    endpoint (works for private buckets) and the public URL endpoint with
+    cache-busting (works for public buckets even without SELECT RLS policies).
+    """
+    if not supabase or not storage_key:
+        return None
 
-    def _worker():
+    try:
+        data = supabase.storage.from_(BUCKET_NAME).download(storage_key)
+        if data:
+            return data
+    except Exception:
+        pass
+
+    try:
+        pub_url = supabase.storage.from_(BUCKET_NAME).get_public_url(storage_key)
+        if pub_url:
+            sep = "&" if "?" in pub_url else "?"
+            bust_url = f"{pub_url}{sep}t={int(time.time() * 1000)}"
+            req = urllib.request.Request(
+                bust_url,
+                headers={
+                    "User-Agent": "ComponentLocator/1.4",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    data = resp.read()
+                    if data:
+                        return data
+    except Exception:
+        pass
+
+    return None
+
+
+def _upload_media_to_supabase_sync(
+    local_path: str, storage_key: str, content_type: str
+) -> bool:
+    if not supabase or not os.path.exists(local_path):
+        return False
+    last_err = ""
+    for opts in (
+        {"content-type": content_type, "upsert": "true"},
+        {"content-type": content_type},
+        {"content-type": "image/jpeg", "upsert": "true"},
+        {"content-type": "image/jpeg"},
+    ):
         try:
             with open(local_path, "rb") as f:
                 supabase.storage.from_(BUCKET_NAME).upload(
                     path=storage_key,
                     file=f,
-                    file_options={"content-type": content_type, "upsert": "true"},
+                    file_options=opts,
                 )
-        except Exception:
-            try:
-                with open(local_path, "rb") as f:
-                    supabase.storage.from_(BUCKET_NAME).upload(
-                        path=storage_key,
-                        file=f,
-                        file_options={"content-type": content_type},
-                    )
-            except Exception as ex:
-                print(
-                    f"[media] supabase backup warning for {storage_key}: {ex}",
-                    flush=True,
-                )
+            return True
+        except Exception as ex:
+            last_err = str(ex)
+    print(
+        f"[media] supabase backup warning for {storage_key}: {last_err}",
+        flush=True,
+    )
+    return False
 
-    threading.Thread(target=_worker, daemon=True).start()
+
+def _upload_media_to_supabase_async(
+    local_path: str, storage_key: str, content_type: str
+):
+    if not supabase or not os.path.exists(local_path):
+        return
+    threading.Thread(
+        target=_upload_media_to_supabase_sync,
+        args=(local_path, storage_key, content_type),
+        daemon=True,
+    ).start()
 
 
 def store_image_bytes(
@@ -284,7 +345,7 @@ def store_image_bytes(
 ) -> tuple[str, bytes]:
     """
     Process (auto-crop if avatar, auto-orient if post), save locally for
-    same-origin serving, back up to Supabase Storage, and return `(url, bytes)`.
+    same-origin serving, back up reliably to Supabase Storage, and return `(url, bytes)`.
     """
     if is_avatar:
         processed_bytes, final_name = auto_crop_avatar_bytes(raw_bytes)
@@ -301,7 +362,7 @@ def store_image_bytes(
     local_path = os.path.join(TEMP_UPLOAD_FOLDER, storage_key)
     with open(local_path, "wb") as f:
         f.write(processed_bytes)
-    _upload_media_to_supabase_async(local_path, storage_key, content_type)
+    _upload_media_to_supabase_sync(local_path, storage_key, content_type)
     return f"/{storage_key}", processed_bytes
 
 
@@ -319,14 +380,14 @@ def cache_external_image(url: str, is_avatar: bool = False) -> str | None:
         if os.path.exists(local_target) and os.path.getsize(local_target) > 0:
             return f"/{safe_key}"
         if supabase:
-            try:
-                data = supabase.storage.from_(BUCKET_NAME).download(raw_key)
-                if data:
+            data = _download_storage_bytes(raw_key)
+            if data:
+                try:
                     with open(local_target, "wb") as f:
                         f.write(data)
                     return f"/{safe_key}"
-            except Exception:
-                pass
+                except OSError:
+                    pass
 
     prefix = "extpfp" if is_avatar else "ext"
     url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
@@ -392,14 +453,14 @@ def resolve_media_src(src: str | None, is_avatar: bool = False) -> str | None:
         return f"/{key}"
 
     if supabase:
-        try:
-            data = supabase.storage.from_(BUCKET_NAME).download(key)
-            if data:
+        data = _download_storage_bytes(key)
+        if data:
+            try:
                 with open(local_path, "wb") as f:
                     f.write(data)
                 return f"/{key}"
-        except Exception as ex:
-            print(f"[media] restore from supabase failed for {key}: {ex}", flush=True)
+            except OSError as ex:
+                print(f"[media] cache write failed for {key}: {ex}", flush=True)
 
     return f"/{key}" if os.path.exists(local_path) else None
 
@@ -447,17 +508,31 @@ def _is_valid_gmail(email: str) -> bool:
     return bool(re.match(r"^[a-z0-9._%+-]+@(gmail\.com|googlemail\.com)$", e))
 
 
-# ---------- Persistence (Posts & Individual Gmail Accounts) ----------
+# ---------- Persistence (Posts, Individual Gmail Accounts & Notifications) ----------
+def _pick_newer_state(current, candidate):
+    if not isinstance(candidate, dict):
+        return current
+    if not isinstance(current, dict):
+        return candidate
+    if candidate.get("updated_at", 0) >= current.get("updated_at", 0):
+        return candidate
+    return current
+
+
 def _download_json_from_supabase(primary_obj: str, snap_dir: str):
     loaded = None
     if not supabase:
         return None
-    try:
-        data = supabase.storage.from_(BUCKET_NAME).download(primary_obj)
-        if data:
-            loaded = json.loads(data.decode("utf-8"))
-    except Exception:
-        pass
+
+    jpeg_alias = os.path.splitext(primary_obj)[0] + ".jpg"
+    for obj_key in (primary_obj, jpeg_alias):
+        try:
+            data = _download_storage_bytes(obj_key)
+            if data:
+                parsed = json.loads(data.decode("utf-8"))
+                loaded = _pick_newer_state(loaded, parsed)
+        except Exception:
+            pass
 
     try:
         items = supabase.storage.from_(BUCKET_NAME).list(snap_dir)
@@ -465,22 +540,16 @@ def _download_json_from_supabase(primary_obj: str, snap_dir: str):
             [
                 it["name"]
                 for it in (items or [])
-                if isinstance(it, dict) and it.get("name", "").endswith(".json")
+                if isinstance(it, dict)
+                and it.get("name", "").endswith((".json", ".jpg"))
             ],
             reverse=True,
         )
         if names:
-            snap_bytes = supabase.storage.from_(BUCKET_NAME).download(
-                f"{snap_dir}/{names[0]}"
-            )
+            snap_bytes = _download_storage_bytes(f"{snap_dir}/{names[0]}")
             if snap_bytes:
                 snap_data = json.loads(snap_bytes.decode("utf-8"))
-                if loaded is None or (
-                    isinstance(snap_data, dict)
-                    and isinstance(loaded, dict)
-                    and snap_data.get("updated_at", 0) > loaded.get("updated_at", 0)
-                ):
-                    loaded = snap_data
+                loaded = _pick_newer_state(loaded, snap_data)
     except Exception:
         pass
     return loaded
@@ -501,29 +570,76 @@ def _upload_json_to_supabase(
         if not supabase:
             return
 
+        jpeg_alias = os.path.splitext(primary_obj)[0] + ".jpg"
+        snap_path = f"{snap_dir}/{int(time.time() * 1000)}.jpg"
         tmp_remote = os.path.join(TEMP_UPLOAD_FOLDER, f"_sync_{uuid.uuid4().hex}.json")
+        last_err = ""
+        synced = False
         try:
             with open(tmp_remote, "wb") as f:
                 f.write(payload_bytes)
-            try:
-                with open(tmp_remote, "rb") as f:
-                    supabase.storage.from_(BUCKET_NAME).upload(
-                        path=primary_obj,
-                        file=f,
-                        file_options={
-                            "content-type": "application/json",
-                            "upsert": "true",
-                        },
-                    )
-            except Exception:
-                snap_path = f"{snap_dir}/{int(time.time() * 1000)}.json"
-                with open(tmp_remote, "rb") as f:
-                    supabase.storage.from_(BUCKET_NAME).upload(
-                        path=snap_path,
-                        file=f,
-                        file_options={"content-type": "application/json"},
-                    )
+
+            attempts = [
+                (
+                    "upload",
+                    primary_obj,
+                    {
+                        "content-type": "application/json",
+                        "upsert": "true",
+                        "cache-control": "0",
+                    },
+                ),
+                (
+                    "update",
+                    primary_obj,
+                    {"content-type": "application/json", "cache-control": "0"},
+                ),
+                (
+                    "upload",
+                    jpeg_alias,
+                    {
+                        "content-type": "image/jpeg",
+                        "upsert": "true",
+                        "cache-control": "0",
+                    },
+                ),
+                (
+                    "update",
+                    jpeg_alias,
+                    {"content-type": "image/jpeg", "cache-control": "0"},
+                ),
+                (
+                    "upload",
+                    snap_path,
+                    {"content-type": "image/jpeg", "cache-control": "0"},
+                ),
+            ]
+            bucket = supabase.storage.from_(BUCKET_NAME)
+            for method_name, obj_path, opts in attempts:
+                try:
+                    with open(tmp_remote, "rb") as f:
+                        if method_name == "update" and hasattr(bucket, "update"):
+                            bucket.update(path=obj_path, file=f, file_options=opts)
+                        else:
+                            bucket.upload(path=obj_path, file=f, file_options=opts)
+                    synced = True
+                    break
+                except Exception as ex:
+                    last_err = str(ex)
+
+            if synced:
+                CLOUD_SYNC_STATE["ok"] = True
+                CLOUD_SYNC_STATE["detail"] = "Synced to Supabase Cloud"
+            else:
+                CLOUD_SYNC_STATE["ok"] = False
+                CLOUD_SYNC_STATE["detail"] = f"Cloud sync error: {last_err[:90]}"
+                print(
+                    f"[storage] supabase sync warning ({primary_obj}): {last_err}",
+                    flush=True,
+                )
         except Exception as ex:
+            CLOUD_SYNC_STATE["ok"] = False
+            CLOUD_SYNC_STATE["detail"] = f"Cloud sync error: {str(ex)[:90]}"
             print(f"[storage] supabase sync warning ({primary_obj}): {ex}", flush=True)
         finally:
             if os.path.exists(tmp_remote):
@@ -574,7 +690,7 @@ def _normalize_posts(raw_list) -> list[dict]:
 
 
 def load_initial_state():
-    global POSTS, ACCOUNTS
+    global POSTS, ACCOUNTS, NOTIFICATIONS
 
     acc_loaded = _download_json_from_supabase(
         REMOTE_ACCOUNTS_OBJECT, REMOTE_ACCOUNTS_SNAPSHOT_DIR
@@ -588,6 +704,7 @@ def load_initial_state():
     raw_accounts = (
         acc_loaded.get("accounts", {}) if isinstance(acc_loaded, dict) else {}
     )
+    ACCOUNTS.clear()
     if isinstance(raw_accounts, dict):
         for email_key, info in raw_accounts.items():
             if isinstance(info, dict):
@@ -616,6 +733,30 @@ def load_initial_state():
         POSTS = _normalize_posts(posts_loaded)
     else:
         POSTS = []
+
+    notifs_loaded = _download_json_from_supabase(
+        REMOTE_NOTIFS_OBJECT, REMOTE_NOTIFS_SNAPSHOT_DIR
+    )
+    if notifs_loaded is None and os.path.exists(LOCAL_NOTIFS_FILE):
+        try:
+            with open(LOCAL_NOTIFS_FILE, "r", encoding="utf-8") as f:
+                notifs_loaded = json.load(f)
+        except Exception:
+            notifs_loaded = None
+
+    if isinstance(notifs_loaded, dict) and isinstance(
+        notifs_loaded.get("notifications"), list
+    ):
+        NOTIFICATIONS = [
+            n for n in notifs_loaded["notifications"] if isinstance(n, dict)
+        ][:50]
+    else:
+        NOTIFICATIONS = []
+
+    print(
+        f"[storage] Restored {len(ACCOUNTS)} accounts, {len(POSTS)} posts, {len(NOTIFICATIONS)} notifications",
+        flush=True,
+    )
 
 
 def save_posts_async():
@@ -663,6 +804,24 @@ def save_accounts_async():
             LOCAL_ACCOUNTS_FILE,
             REMOTE_ACCOUNTS_OBJECT,
             REMOTE_ACCOUNTS_SNAPSHOT_DIR,
+        ),
+        daemon=True,
+    ).start()
+
+
+def save_notifications_async():
+    snapshot = {
+        "updated_at": time.time(),
+        "notifications": NOTIFICATIONS[:50],
+    }
+    payload_bytes = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+    threading.Thread(
+        target=_upload_json_to_supabase,
+        args=(
+            payload_bytes,
+            LOCAL_NOTIFS_FILE,
+            REMOTE_NOTIFS_OBJECT,
+            REMOTE_NOTIFS_SNAPSHOT_DIR,
         ),
         daemon=True,
     ).start()
@@ -1583,6 +1742,7 @@ async def main(page: ft.Page):
 
     def broadcast_sync():
         save_posts_async()
+        save_notifications_async()
         try:
             page.pubsub.send_others("feed_updated")
         except Exception:
@@ -2977,6 +3137,31 @@ async def main(page: ft.Page):
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
+        cloud_sync_chip = ft.Container(
+            bgcolor=SURFACE,
+            border_radius=10,
+            padding=pad(10, 7, 10, 7),
+            content=ft.Row(
+                [
+                    ft.Icon(
+                        ft.Icons.CLOUD_DONE_OUTLINED
+                        if CLOUD_SYNC_STATE["ok"]
+                        else ft.Icons.CLOUD_OFF_OUTLINED,
+                        color=BADGE_BG if CLOUD_SYNC_STATE["ok"] else ACCENT,
+                        size=16,
+                    ),
+                    ft.Text(
+                        f'{CLOUD_SYNC_STATE["detail"]} · {len(POSTS)} posts · {len(ACCOUNTS)} accounts',
+                        size=11,
+                        color=MUTED,
+                        expand=True,
+                    ),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+
         show_sheet(
             header,
             [
@@ -2985,6 +3170,7 @@ async def main(page: ft.Page):
                     spacing=8,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
+                cloud_sync_chip,
                 account_badge,
                 stats,
                 uname,
