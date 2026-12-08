@@ -2305,12 +2305,126 @@ async def main(page: ft.Page):
             render_feed()
             feed.update()
 
-    async def focus_search(e):
-        if search_ref.current:
-            try:
-                await asyncio.wait_for(search_ref.current.focus(), timeout=3.0)
-            except Exception:
-                pass
+    def focus_search(e):
+        def apply_query(q_val: str, close_sheet: bool = False):
+            search_query["value"] = q_val
+            if search_ref.current:
+                search_ref.current.value = q_val
+                try:
+                    search_ref.current.update()
+                except Exception:
+                    pass
+            render_feed()
+            feed.update()
+            count = sum(1 for p in POSTS if matches(p, q_val))
+            count_text.value = (
+                f"{count} matching post{'s' if count != 1 else ''}"
+                if q_val.strip()
+                else f"Showing all {len(POSTS)} post{'s' if len(POSTS) != 1 else ''}"
+            )
+            if close_sheet:
+                page.pop_dialog()
+            else:
+                try:
+                    count_text.update()
+                except Exception:
+                    pass
+
+        initial_q = search_query["value"]
+        initial_count = sum(1 for p in POSTS if matches(p, initial_q))
+        count_text = ft.Text(
+            (
+                f"{initial_count} matching post{'s' if initial_count != 1 else ''}"
+                if initial_q.strip()
+                else f"Showing all {len(POSTS)} post{'s' if len(POSTS) != 1 else ''}"
+            ),
+            size=12,
+            color=MUTED,
+        )
+
+        sheet_input = field(
+            hint="Search components, tags, location, or users...",
+            value=initial_q,
+            prefix_icon=ft.Icons.SEARCH,
+            autofocus=True,
+            border_radius=20,
+            content_padding=pad(12, 10, 14, 10),
+            on_change=lambda ev: apply_query(ev.control.value or "", False),
+            on_submit=lambda ev: apply_query(ev.control.value or "", True),
+        )
+
+        seen_tags: list[str] = []
+        seen_lower: set[str] = set()
+        for p in POSTS:
+            for t in p.get("labels", []):
+                clean_t = (t or "").strip()
+                if clean_t and clean_t.lower() not in seen_lower:
+                    seen_lower.add(clean_t.lower())
+                    seen_tags.append(clean_t)
+                if len(seen_tags) >= 10:
+                    break
+            if len(seen_tags) >= 10:
+                break
+
+        tag_controls: list[ft.Control] = []
+        if seen_tags:
+            tag_controls.append(
+                ft.Text("Quick Tags", size=12, weight=ft.FontWeight.W_600, color=MUTED)
+            )
+            tag_controls.append(
+                ft.Row(
+                    [
+                        ft.Container(
+                            bgcolor=SURFACE,
+                            border_radius=8,
+                            padding=pad(10, 6, 10, 6),
+                            ink=True,
+                            on_click=lambda ev, tag=t: apply_query(tag, True),
+                            content=ft.Text(
+                                t,
+                                size=12,
+                                weight=ft.FontWeight.W_600,
+                                color=ACCENT,
+                            ),
+                        )
+                        for t in seen_tags
+                    ],
+                    spacing=8,
+                    wrap=True,
+                )
+            )
+
+        clear_btn, _ = loading_pill_btn(
+            "Clear",
+            lambda ev: apply_query("", True),
+            bgcolor=SURFACE,
+            text_color=TEXT,
+            icon=ft.Icons.CLEAR_ROUNDED,
+        )
+        results_btn, _ = loading_pill_btn(
+            "Show Results",
+            lambda ev: apply_query(sheet_input.value or "", True),
+            bgcolor=ACCENT,
+            text_color=ON_ACCENT,
+            icon=ft.Icons.SEARCH_ROUNDED,
+        )
+
+        show_sheet(
+            "Search Components",
+            [
+                sheet_input,
+                count_text,
+                *tag_controls,
+                ft.Row(
+                    [
+                        ft.Container(clear_btn, expand=True),
+                        ft.Container(results_btn, expand=True),
+                    ],
+                    spacing=10,
+                ),
+            ],
+            spacing=12,
+        )
 
     def open_notifications(e):
         my_email = (profile["email"] or "").lower()
