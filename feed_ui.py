@@ -1,10 +1,3 @@
-"""
-Component Locator - Convenience launcher for local development.
-
-Forwards directly to `src/main.py` so running `python feed_ui.py`,
-`flet run feed_ui.py`, or `python src/main.py` all run the exact same app.
-"""
-
 import os
 import sys
 

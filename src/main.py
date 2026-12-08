@@ -1,23 +1,3 @@
-"""
-Component Locator - Cloud Feed App built with Flet 1.x + Supabase Storage.
-
-Features:
-- Individual Gmail Accounts: Dedicated "Sign In" and "Create Account" tabs,
-  unique per-user profiles, per-account liked posts, author mini-profiles on
-  every post card, Switch Account / Sign Out, and persistent sessions.
-- Smart Auto-Crop Profile Pictures (Pillow): Automatically fixes phone camera
-  EXIF rotation and center-crops any portrait/landscape photo into a crisp
-  256x256 1:1 square avatar.
-- Fixed Flet 1.1.4 FilePicker service registration + Android APK v1.3 native
-  Gallery/Photo Picker integration.
-- Smooth Loading Indicators (`ft.ProgressRing`) on Gmail Sign-In, Account
-  Creation, Post Publishing, Profile Saving, and Photo Uploading/Cropping.
-- Same-origin media cache (`TEMP_UPLOAD_FOLDER` + Supabase Storage backup) so
-  every post image, pasted external URL, and profile picture renders reliably
-  under `Cross-Origin-Embedder-Policy: require-corp`.
-- Render free-tier keep-alive background self-ping every 10 minutes.
-"""
-
 import asyncio
 import hashlib
 import hmac
@@ -164,12 +144,6 @@ _MEDIA_CACHE: dict[str, str] = {}
 
 
 def _attach_service(page: ft.Page, svc) -> None:
-    """
-    Safely attach a Flet Service across Flet 1.1.2 - 1.1.4+.
-    In Flet 1.1.4+, Service._auto_register=True already registers the service in
-    `page._services`; appending it to `page.services` as well would duplicate its
-    control ID in two registries and break `ft.PickFiles` ClientActions!
-    """
     if getattr(svc, "_auto_register", False) and hasattr(page, "_services"):
         return
     if svc not in page.services:
@@ -177,10 +151,6 @@ def _attach_service(page: ft.Page, svc) -> None:
 
 
 def auto_crop_avatar_bytes(raw_bytes: bytes, size: int = 256) -> tuple[bytes, str]:
-    """
-    Auto-orient (EXIF) and smart center-crop any uploaded profile picture into a
-    crisp 1:1 square (256x256, slightly upper-center biased so faces fit cleanly).
-    """
     if not PilImage or not PilImageOps or not raw_bytes:
         return raw_bytes, "avatar.jpg"
     try:
@@ -213,7 +183,6 @@ def auto_crop_avatar_bytes(raw_bytes: bytes, size: int = 256) -> tuple[bytes, st
 def normalize_post_image_bytes(
     raw_bytes: bytes, original_name: str = "photo.jpg"
 ) -> tuple[bytes, str]:
-    """Auto-fix EXIF phone rotation and cap huge 12MP photos to 1280px max edge."""
     if not PilImage or not PilImageOps or not raw_bytes:
         return raw_bytes, original_name
     if original_name.lower().endswith((".svg", ".gif")):
@@ -256,11 +225,6 @@ def _guess_ext(filename_or_url: str, content_type: str = "") -> str:
 
 
 def _download_storage_bytes(storage_key: str) -> bytes | None:
-    """
-    Download an object from Supabase Storage using both the authenticated SDK
-    endpoint (works for private buckets) and the public URL endpoint with
-    cache-busting (works for public buckets even without SELECT RLS policies).
-    """
     if not supabase or not storage_key:
         return None
 
@@ -340,10 +304,6 @@ def store_image_bytes(
     original_name: str = "photo.jpg",
     is_avatar: bool = False,
 ) -> tuple[str, bytes]:
-    """
-    Process (auto-crop if avatar, auto-orient if post), save locally for
-    same-origin serving, back up reliably to Supabase Storage, and return `(url, bytes)`.
-    """
     if is_avatar:
         processed_bytes, final_name = auto_crop_avatar_bytes(raw_bytes)
     else:
@@ -365,7 +325,6 @@ def store_image_bytes(
 
 
 def cache_external_image(url: str, is_avatar: bool = False) -> str | None:
-    """Download an external image URL to TEMP_UPLOAD_FOLDER so COEP never blocks it."""
     url = (url or "").strip()
     if not url:
         return None
@@ -971,11 +930,6 @@ def loading_pill_btn(
     icon=None,
     loading_label: str = "Please wait...",
 ):
-    """
-    A pill button with built-in loading spinner state (`set_loading(True/False)`).
-    Prevents double-clicks and immediately displays an animated `ProgressRing`
-    when signing into Gmail, creating an account, or publishing a post.
-    """
     busy = {"active": False}
 
     def _build_idle_row():
