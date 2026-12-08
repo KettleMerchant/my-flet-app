@@ -1808,15 +1808,22 @@ async def main(page: ft.Page):
             page.run_task(persist_client_session)
 
         if liked_now:
-            NOTIFICATIONS.insert(
-                0,
-                {
-                    "target_email": post.get("author_email", ""),
-                    "actor_email": profile["email"],
-                    "text": f'{profile["username"]} liked "{post["description"][:36]}"',
-                    "meta": "Just now",
-                },
-            )
+            author_email = (post.get("author_email") or "").strip().lower()
+            actor_email = (profile["email"] or "").strip().lower()
+            is_self = bool(actor_email and author_email and actor_email == author_email)
+            if not is_self:
+                NOTIFICATIONS.insert(
+                    0,
+                    {
+                        "category": "personal",
+                        "kind": "like",
+                        "target_email": author_email,
+                        "target_username": post.get("username", ""),
+                        "actor_email": actor_email,
+                        "text": f'{profile["username"]} liked your post "{post["description"][:36]}"',
+                        "meta": "Just now",
+                    },
+                )
         broadcast_sync()
 
     # ---------- View Any User's Individual Public Profile ----------
@@ -2026,15 +2033,22 @@ async def main(page: ft.Page):
                 }
             )
             post["comments"] = len(clist)
-            NOTIFICATIONS.insert(
-                0,
-                {
-                    "target_email": post.get("author_email", ""),
-                    "actor_email": profile["email"],
-                    "text": f'{profile["username"]} commented: "{text[:40]}"',
-                    "meta": "Just now",
-                },
-            )
+            author_email = (post.get("author_email") or "").strip().lower()
+            actor_email = (profile["email"] or "").strip().lower()
+            is_self = bool(actor_email and author_email and actor_email == author_email)
+            if not is_self:
+                NOTIFICATIONS.insert(
+                    0,
+                    {
+                        "category": "personal",
+                        "kind": "comment",
+                        "target_email": author_email,
+                        "target_username": post.get("username", ""),
+                        "actor_email": actor_email,
+                        "text": f'{profile["username"]} commented on your post: "{text[:40]}"',
+                        "meta": "Just now",
+                    },
+                )
             comment_input.value = ""
             render_comments()
             title.update()
@@ -2427,53 +2441,148 @@ async def main(page: ft.Page):
         )
 
     def open_notifications(e):
-        my_email = (profile["email"] or "").lower()
-        visible_notifs = [
-            n
-            for n in NOTIFICATIONS
-            if not n.get("target_email")
-            or not my_email
-            or n.get("target_email", "").lower() == my_email
-        ]
-        items = (
-            [
-                ft.Container(
-                    bgcolor=SURFACE,
-                    border_radius=12,
-                    padding=pad(12, 10, 12, 10),
-                    content=ft.Row(
-                        [
-                            ft.Icon(
-                                ft.Icons.NOTIFICATIONS_ACTIVE_OUTLINED,
-                                color=ACCENT,
-                                size=20,
-                            ),
-                            ft.Column(
-                                [
-                                    ft.Text(n["text"], size=13, color=TEXT_BODY),
-                                    ft.Text(n["meta"], size=11, color=MUTED),
-                                ],
-                                spacing=2,
-                                expand=True,
-                            ),
-                        ],
-                        spacing=10,
-                    ),
-                )
-                for n in visible_notifs[:20]
-            ]
-            if visible_notifs
-            else [
-                ft.Container(
-                    padding=pad(0, 28, 0, 28),
-                    alignment=CENTER,
-                    content=ft.Text("No notifications yet.", size=13, color=MUTED),
-                )
-            ]
+        my_email = (profile["email"] or "").strip().lower()
+        my_name = (profile["username"] or "").strip().lower()
+
+        def _classify(n: dict) -> tuple[str, str]:
+            cat = n.get("category")
+            kind = n.get("kind")
+            txt = (n.get("text") or "").lower()
+            if not cat:
+                if not n.get("target_email") and ("posted" in txt or "uploaded" in txt):
+                    cat = "global"
+                else:
+                    cat = "personal"
+            if not kind:
+                if cat == "global":
+                    kind = "upload"
+                elif "commented" in txt:
+                    kind = "comment"
+                else:
+                    kind = "like"
+            return cat, kind
+
+        personal_notifs: list[tuple[dict, str]] = []
+        global_notifs: list[tuple[dict, str]] = []
+
+        for n in NOTIFICATIONS:
+            cat, kind = _classify(n)
+            if cat == "global":
+                global_notifs.append((n, kind))
+            else:
+                t_email = (n.get("target_email") or "").strip().lower()
+                t_name = (n.get("target_username") or "").strip().lower()
+                if my_email:
+                    if t_email == my_email:
+                        personal_notifs.append((n, kind))
+                elif not t_email and t_name and t_name == my_name:
+                    personal_notifs.append((n, kind))
+
+        default_tab = (
+            "personal"
+            if (my_email and personal_notifs) or not global_notifs
+            else "global"
         )
-        show_sheet(
-            "Notifications", [ft.ListView(controls=items, height=240, spacing=8)]
+        tab_state = {"tab": default_tab}
+
+        tab_personal_btn = ft.Container(
+            expand=True, height=38, border_radius=10, alignment=CENTER, ink=True
         )
+        tab_global_btn = ft.Container(
+            expand=True, height=38, border_radius=10, alignment=CENTER, ink=True
+        )
+        list_view = ft.ListView(height=280, spacing=8)
+
+        def _render_cards(entries: list[tuple[dict, str]], empty_msg: str):
+            if not entries:
+                return [
+                    ft.Container(
+                        padding=pad(12, 36, 12, 36),
+                        alignment=CENTER,
+                        content=ft.Text(
+                            empty_msg,
+                            size=13,
+                            color=MUTED,
+                            text_align=ft.TextAlign.CENTER,
+                        ),
+                    )
+                ]
+            cards: list[ft.Control] = []
+            for n, kind in entries[:25]:
+                if kind == "like":
+                    icon_name, icon_color = ft.Icons.FAVORITE_ROUNDED, ACCENT
+                elif kind == "comment":
+                    icon_name, icon_color = ft.Icons.CHAT_BUBBLE_ROUNDED, GMAIL_BLUE
+                else:
+                    icon_name, icon_color = ft.Icons.CLOUD_UPLOAD_OUTLINED, BADGE_BG
+                cards.append(
+                    ft.Container(
+                        bgcolor=SURFACE,
+                        border_radius=12,
+                        padding=pad(12, 10, 12, 10),
+                        content=ft.Row(
+                            [
+                                ft.Icon(icon_name, color=icon_color, size=20),
+                                ft.Column(
+                                    [
+                                        ft.Text(n.get("text", ""), size=13, color=TEXT_BODY),
+                                        ft.Text(n.get("meta", ""), size=11, color=MUTED),
+                                    ],
+                                    spacing=2,
+                                    expand=True,
+                                ),
+                            ],
+                            spacing=10,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    )
+                )
+            return cards
+
+        def refresh_notif_tabs():
+            is_personal = tab_state["tab"] == "personal"
+            tab_personal_btn.bgcolor = ACCENT if is_personal else SURFACE
+            tab_personal_btn.content = ft.Text(
+                f"For You ({len(personal_notifs)})",
+                size=13,
+                weight=ft.FontWeight.W_700 if is_personal else ft.FontWeight.W_500,
+                color=ON_ACCENT if is_personal else MUTED,
+            )
+            tab_global_btn.bgcolor = GMAIL_BLUE if not is_personal else SURFACE
+            tab_global_btn.content = ft.Text(
+                f"Global Uploads ({len(global_notifs)})",
+                size=13,
+                weight=ft.FontWeight.W_700 if not is_personal else ft.FontWeight.W_500,
+                color=TEXT if not is_personal else MUTED,
+            )
+            if is_personal:
+                empty_msg = (
+                    "No likes or comments on your posts yet."
+                    if my_email
+                    else "Sign in to your Gmail account to receive personal like & comment notifications."
+                )
+                list_view.controls = _render_cards(personal_notifs, empty_msg)
+            else:
+                list_view.controls = _render_cards(
+                    global_notifs, "No global component uploads yet."
+                )
+
+        def switch_notif_tab(new_tab: str):
+            tab_state["tab"] = new_tab
+            refresh_notif_tabs()
+            page.update()
+
+        tab_personal_btn.on_click = lambda ev: switch_notif_tab("personal")
+        tab_global_btn.on_click = lambda ev: switch_notif_tab("global")
+        refresh_notif_tabs()
+
+        tabs_bar = ft.Container(
+            bgcolor=SURFACE,
+            border_radius=12,
+            padding=pad(4, 4, 4, 4),
+            content=ft.Row([tab_personal_btn, tab_global_btn], spacing=6),
+        )
+        show_sheet("Notifications", [tabs_bar, list_view], spacing=12)
 
     # ---------- Create Post Sheet (with photo upload spinner & Post spinner) ----------
     def open_create_post(e):
@@ -2624,9 +2733,11 @@ async def main(page: ft.Page):
             NOTIFICATIONS.insert(
                 0,
                 {
+                    "category": "global",
+                    "kind": "upload",
                     "target_email": "",
                     "actor_email": profile["email"],
-                    "text": f'{profile["username"]} posted "{text[:36]}" ({formatted_price})',
+                    "text": f'{profile["username"]} uploaded "{text[:36]}" ({formatted_price})',
                     "meta": "Just now",
                 },
             )
