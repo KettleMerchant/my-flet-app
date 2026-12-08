@@ -1497,8 +1497,7 @@ async def main(page: ft.Page):
         files = await post_picker.pick_files(
             allow_multiple=False,
             file_type=ft.FilePickerFileType.IMAGE,
-            with_data=True,
-            compression_quality=82,
+            with_data=False,
             cancel_upload_on_window_blur=False,
         )
         await _handle_picked_files(files, post_picker, False, post_upload_cb)
@@ -1507,8 +1506,7 @@ async def main(page: ft.Page):
         files = await avatar_picker.pick_files(
             allow_multiple=False,
             file_type=ft.FilePickerFileType.IMAGE,
-            with_data=True,
-            compression_quality=85,
+            with_data=False,
             cancel_upload_on_window_blur=False,
         )
         await _handle_picked_files(files, avatar_picker, True, avatar_upload_cb)
@@ -1528,8 +1526,7 @@ async def main(page: ft.Page):
                     target_picker,
                     allow_multiple=False,
                     file_type=ft.FilePickerFileType.IMAGE,
-                    with_data=True,
-                    compression_quality=85 if for_avatar else 82,
+                    with_data=False,
                     cancel_upload_on_window_blur=False,
                 ),
             )
@@ -2370,10 +2367,46 @@ async def main(page: ft.Page):
             spacing=8,
         )
 
+        ua = (getattr(page, "client_user_agent", "") or "")
+        is_old_apk = ("; wv)" in ua or "Version/4.0 Chrome/" in ua) and (
+            "ComponentLocatorAPK/1.4" not in ua
+        )
+        old_apk_warning: list[ft.Control] = []
+        if is_old_apk and os.path.exists(BUNDLED_APK_DST):
+            old_apk_warning.append(
+                ft.Container(
+                    bgcolor="#2B161B",
+                    border=border_all(1, ACCENT),
+                    border_radius=12,
+                    padding=pad(12, 10, 12, 10),
+                    content=ft.Column(
+                        [
+                            ft.Text(
+                                "Older APK detected — install v1.4 to enable Gallery Photo Upload:",
+                                size=12,
+                                weight=ft.FontWeight.W_600,
+                                color=TEXT,
+                            ),
+                            ft.Button(
+                                content="Tap to Update Android App (v1.4 · 65 KB)",
+                                icon=ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
+                                bgcolor=ACCENT,
+                                color=ON_ACCENT,
+                                icon_color=ON_ACCENT,
+                                height=36,
+                                url=f"{PUBLIC_APP_URL}/component-locator.apk",
+                            ),
+                        ],
+                        spacing=8,
+                    ),
+                )
+            )
+
         show_sheet(
             "Create Post",
             [
                 posting_as,
+                *old_apk_warning,
                 desc,
                 ft.Row(
                     [ft.Container(price, expand=True), ft.Container(loc, expand=True)],
@@ -2710,7 +2743,7 @@ async def main(page: ft.Page):
         if os.path.exists(BUNDLED_APK_DST):
             apk_hint.append(
                 ft.Button(
-                    content="Download Updated Android App (.apk v1.3)",
+                    content="Download Updated Android App (.apk v1.4)",
                     icon=ft.Icons.ANDROID_ROUNDED,
                     bgcolor=SURFACE,
                     color=BADGE_BG,
@@ -2913,7 +2946,7 @@ async def main(page: ft.Page):
         if os.path.exists(BUNDLED_APK_DST):
             extra_footer.append(
                 ft.Button(
-                    content="Download Updated Android App (.apk v1.3)",
+                    content="Download Updated Android App (.apk v1.4)",
                     icon=ft.Icons.ANDROID_ROUNDED,
                     bgcolor=SURFACE,
                     color=BADGE_BG,
