@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import hashlib
 import hmac
 import io
@@ -641,6 +642,56 @@ def _upload_json_to_supabase(
                     pass
 
 
+PH_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _infer_media_timestamp(src: str | None) -> float | None:
+    if not src or not isinstance(src, str):
+        return None
+    m = re.search(r"_(1\d{9})_", src)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def format_time_ago(created_at, fallback: str = "Just now") -> str:
+    if created_at is None:
+        return fallback or "Just now"
+    try:
+        ts = float(created_at)
+    except (TypeError, ValueError):
+        return fallback or "Just now"
+    if ts <= 0:
+        return fallback or "Just now"
+    elapsed = max(0.0, time.time() - ts)
+    if elapsed < 60:
+        return "Just now"
+    if elapsed < 3600:
+        return f"{int(elapsed // 60)}m ago"
+    if elapsed < 86400:
+        return f"{int(elapsed // 3600)}h ago"
+    if elapsed < 604800:
+        return f"{int(elapsed // 86400)}d ago"
+    dt = datetime.datetime.fromtimestamp(ts, tz=PH_TZ)
+    now_dt = datetime.datetime.now(tz=PH_TZ)
+    if dt.year == now_dt.year:
+        return f"{dt.strftime('%b')} {dt.day}"
+    return f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+
+
+def format_post_meta(post: dict) -> str:
+    place = (post.get("location") or "").strip()
+    if not place:
+        raw_meta = str(post.get("meta") or "")
+        if "·" in raw_meta:
+            place = raw_meta.split("·", 1)[1].strip()
+    ago = format_time_ago(post.get("created_at"), "Just now")
+    return f"{ago} · {place}" if place else ago
+
+
 def _normalize_posts(raw_list) -> list[dict]:
     if not isinstance(raw_list, list):
         return []
@@ -654,6 +705,8 @@ def _normalize_posts(raw_list) -> list[dict]:
         item.setdefault("author_avatar", None)
         item.setdefault("meta", "Just now")
         item.setdefault("location", "")
+        if not item["location"] and "·" in str(item.get("meta", "")):
+            item["location"] = str(item["meta"]).split("·", 1)[1].strip()
         item.setdefault("badge", None)
         if item.get("image_src"):
             resolved = resolve_media_src(item["image_src"])
@@ -661,6 +714,13 @@ def _normalize_posts(raw_list) -> list[dict]:
                 item["image_src"] = resolved
         else:
             item["image_src"] = None
+        raw_ts = item.get("created_at")
+        if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+            item["created_at"] = float(raw_ts)
+        else:
+            inferred = _infer_media_timestamp(item.get("image_src"))
+            item["created_at"] = inferred if inferred else time.time()
+        item["meta"] = format_post_meta(item)
         if item.get("author_avatar"):
             resolved_av = resolve_media_src(item["author_avatar"], is_avatar=True)
             if resolved_av:
@@ -672,10 +732,16 @@ def _normalize_posts(raw_list) -> list[dict]:
         item.setdefault("likes", 0)
         item.setdefault("comment_list", [])
         for c in item["comment_list"]:
-            if isinstance(c, dict) and c.get("avatar"):
-                c["avatar"] = (
-                    resolve_media_src(c["avatar"], is_avatar=True) or c["avatar"]
+            if isinstance(c, dict):
+                if not isinstance(c.get("created_at"), (int, float)):
+                    c["created_at"] = item["created_at"]
+                c["meta"] = format_time_ago(
+                    c.get("created_at"), c.get("meta", "Just now")
                 )
+                if c.get("avatar"):
+                    c["avatar"] = (
+                        resolve_media_src(c["avatar"], is_avatar=True) or c["avatar"]
+                    )
         item["comments"] = len(item["comment_list"])
         cleaned.append(item)
     return cleaned
@@ -719,10 +785,17 @@ def load_initial_state():
         except Exception:
             posts_loaded = None
 
-    if isinstance(posts_loaded, dict):
-        POSTS = _normalize_posts(posts_loaded.get("posts", []))
-    elif isinstance(posts_loaded, list):
-        POSTS = _normalize_posts(posts_loaded)
+    raw_posts_list = (
+        posts_loaded.get("posts", [])
+        if isinstance(posts_loaded, dict)
+        else (posts_loaded if isinstance(posts_loaded, list) else [])
+    )
+    posts_backfilled = any(
+        isinstance(p, dict) and not isinstance(p.get("created_at"), (int, float))
+        for p in (raw_posts_list if isinstance(raw_posts_list, list) else [])
+    )
+    if isinstance(posts_loaded, (dict, list)):
+        POSTS = _normalize_posts(raw_posts_list)
     else:
         POSTS = []
 
@@ -736,14 +809,25 @@ def load_initial_state():
         except Exception:
             notifs_loaded = None
 
+    notifs_backfilled = False
     if isinstance(notifs_loaded, dict) and isinstance(
         notifs_loaded.get("notifications"), list
     ):
         NOTIFICATIONS = [
             n for n in notifs_loaded["notifications"] if isinstance(n, dict)
         ][:50]
+        for n in NOTIFICATIONS:
+            if not isinstance(n.get("created_at"), (int, float)):
+                n["created_at"] = time.time()
+                notifs_backfilled = True
+            n["meta"] = format_time_ago(n.get("created_at"), n.get("meta", "Just now"))
     else:
         NOTIFICATIONS = []
+
+    if posts_backfilled and POSTS:
+        save_posts_async()
+    if notifs_backfilled and NOTIFICATIONS:
+        save_notifications_async()
 
     print(
         f"[storage] Restored {len(ACCOUNTS)} accounts, {len(POSTS)} posts, {len(NOTIFICATIONS)} notifications",
@@ -760,7 +844,8 @@ def save_posts_async():
                 "username": p.get("username", "User"),
                 "author_email": p.get("author_email", ""),
                 "author_avatar": p.get("author_avatar"),
-                "meta": p.get("meta", "Just now"),
+                "created_at": float(p.get("created_at") or time.time()),
+                "meta": format_post_meta(p),
                 "location": p.get("location", ""),
                 "badge": p.get("badge"),
                 "image_src": p.get("image_src"),
@@ -1099,6 +1184,7 @@ def build_post(
     on_comments=None,
     on_more=None,
     on_author_click=None,
+    register_meta_label=None,
 ):
     pid = post.setdefault("id", uuid.uuid4().hex)
     author_pic = lookup_author_avatar(post)
@@ -1129,6 +1215,10 @@ def build_post(
         )
 
     author_tap = (lambda e: on_author_click(post)) if on_author_click else None
+    post["meta"] = format_post_meta(post)
+    meta_label = ft.Text(post["meta"], size=13, color=MUTED)
+    if register_meta_label:
+        register_meta_label(meta_label, post)
 
     header = ft.Container(
         padding=pad(16, 0, 16, 0),
@@ -1153,7 +1243,7 @@ def build_post(
                                 spacing=6,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             ),
-                            ft.Text(post["meta"], size=13, color=MUTED),
+                            meta_label,
                         ],
                         spacing=2,
                     ),
@@ -1727,6 +1817,7 @@ async def main(page: ft.Page):
                         "target_username": post.get("username", ""),
                         "actor_email": actor_email,
                         "text": f'{profile["username"]} liked your post "{post["description"][:36]}"',
+                        "created_at": time.time(),
                         "meta": "Just now",
                     },
                 )
@@ -1887,7 +1978,12 @@ async def main(page: ft.Page):
                                                     color=TEXT,
                                                 ),
                                                 ft.Text(
-                                                    c["meta"], size=12, color=MUTED
+                                                    format_time_ago(
+                                                        c.get("created_at"),
+                                                        c.get("meta", "Just now"),
+                                                    ),
+                                                    size=12,
+                                                    color=MUTED,
                                                 ),
                                             ],
                                             spacing=8,
@@ -1934,6 +2030,7 @@ async def main(page: ft.Page):
                     "author": profile["username"],
                     "author_email": profile["email"],
                     "avatar": profile["avatar_src"],
+                    "created_at": time.time(),
                     "meta": "Just now",
                     "text": text,
                 }
@@ -1952,6 +2049,7 @@ async def main(page: ft.Page):
                         "target_username": post.get("username", ""),
                         "actor_email": actor_email,
                         "text": f'{profile["username"]} commented on your post: "{text[:40]}"',
+                        "created_at": time.time(),
                         "meta": "Just now",
                     },
                 )
@@ -2132,6 +2230,8 @@ async def main(page: ft.Page):
 
         show_sheet("Post Options", option_controls, spacing=10)
 
+    live_meta_labels: list[tuple[ft.Text, dict]] = []
+
     def make_post(p):
         return build_post(
             p,
@@ -2141,6 +2241,7 @@ async def main(page: ft.Page):
             on_comments=open_comments,
             on_more=open_more,
             on_author_click=open_user_public_profile,
+            register_meta_label=lambda ctrl, item: live_meta_labels.append((ctrl, item)),
         )
 
     feed = ft.ListView(
@@ -2155,11 +2256,13 @@ async def main(page: ft.Page):
             not q
             or q in post.get("username", "").lower()
             or q in post.get("description", "").lower()
-            or q in post.get("meta", "").lower()
+            or q in post.get("location", "").lower()
+            or q in format_post_meta(post).lower()
             or any(q in lbl.lower() for lbl in post.get("labels", []))
         )
 
     def render_feed():
+        live_meta_labels.clear()
         q = search_query["value"]
         filtered = [p for p in POSTS if matches(p, q)]
         if q.strip() and not filtered:
@@ -2432,7 +2535,14 @@ async def main(page: ft.Page):
                                 ft.Column(
                                     [
                                         ft.Text(n.get("text", ""), size=13, color=TEXT_BODY),
-                                        ft.Text(n.get("meta", ""), size=11, color=MUTED),
+                                        ft.Text(
+                                            format_time_ago(
+                                                n.get("created_at"),
+                                                n.get("meta", "Just now"),
+                                            ),
+                                            size=11,
+                                            color=MUTED,
+                                        ),
                                     ],
                                     spacing=2,
                                     expand=True,
@@ -2618,11 +2728,13 @@ async def main(page: ft.Page):
                 else "Negotiable"
             )
             place = (loc.value or "").strip()
+            now_ts = time.time()
             new_post = {
                 "id": uuid.uuid4().hex,
                 "username": profile["username"],
                 "author_email": profile["email"],
                 "author_avatar": profile["avatar_src"],
+                "created_at": now_ts,
                 "meta": f"Just now · {place}" if place else "Just now",
                 "location": place,
                 "badge": None,
@@ -2644,6 +2756,7 @@ async def main(page: ft.Page):
                     "target_email": "",
                     "actor_email": profile["email"],
                     "text": f'{profile["username"]} uploaded "{text[:36]}" ({formatted_price})',
+                    "created_at": now_ts,
                     "meta": "Just now",
                 },
             )
@@ -3379,6 +3492,21 @@ async def main(page: ft.Page):
 
     if show_flet_splash:
         page.run_task(_dismiss_splash)
+
+    async def _tick_post_timestamps():
+        while True:
+            await asyncio.sleep(30)
+            for lbl_ctrl, post_ref in list(live_meta_labels):
+                updated_meta = format_post_meta(post_ref)
+                post_ref["meta"] = updated_meta
+                if lbl_ctrl.value != updated_meta:
+                    lbl_ctrl.value = updated_meta
+                    try:
+                        lbl_ctrl.update()
+                    except Exception:
+                        return
+
+    page.run_task(_tick_post_timestamps)
 
 
     try:
