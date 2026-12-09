@@ -43,11 +43,28 @@ LOCAL_ACCOUNTS_FILE = os.path.join(BASE_DIR, "accounts_data.json")
 LOCAL_NOTIFS_FILE = os.path.join(BASE_DIR, "notifs_data.json")
 
 
-BUNDLED_APK_SRC = os.path.join(ASSETS_SRC_FOLDER, "component-locator.apk")
-BUNDLED_APK_DST = os.path.join(TEMP_UPLOAD_FOLDER, "component-locator.apk")
+BUNDLED_APK_SRC = os.path.join(ASSETS_SRC_FOLDER, "compshare.apk")
+BUNDLED_APK_DST = os.path.join(TEMP_UPLOAD_FOLDER, "compshare.apk")
+LEGACY_APK_DST = os.path.join(TEMP_UPLOAD_FOLDER, "component-locator.apk")
+if os.path.isdir(ASSETS_SRC_FOLDER):
+    for _root, _, _files in os.walk(ASSETS_SRC_FOLDER):
+        _rel = os.path.relpath(_root, ASSETS_SRC_FOLDER)
+        _dst_dir = (
+            TEMP_UPLOAD_FOLDER
+            if _rel == "."
+            else os.path.join(TEMP_UPLOAD_FOLDER, _rel)
+        )
+        os.makedirs(_dst_dir, exist_ok=True)
+        for _fn in _files:
+            try:
+                shutil.copyfile(
+                    os.path.join(_root, _fn), os.path.join(_dst_dir, _fn)
+                )
+            except OSError:
+                pass
 if os.path.exists(BUNDLED_APK_SRC):
     try:
-        shutil.copyfile(BUNDLED_APK_SRC, BUNDLED_APK_DST)
+        shutil.copyfile(BUNDLED_APK_SRC, LEGACY_APK_DST)
     except OSError:
         pass
 
@@ -243,7 +260,7 @@ def _download_storage_bytes(storage_key: str) -> bytes | None:
             req = urllib.request.Request(
                 bust_url,
                 headers={
-                    "User-Agent": "ComponentLocator/1.4",
+                    "User-Agent": "Compshare/1.5",
                     "Cache-Control": "no-cache",
                 },
             )
@@ -1320,12 +1337,16 @@ def build_post(
 
 
 async def main(page: ft.Page):
-    page.title = "Component Locator"
+    page.title = "Compshare"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = BG
     page.padding = 0
     page.window.width = 390
     page.window.height = 844
+    try:
+        page.window.icon = os.path.join(ASSETS_SRC_FOLDER, "icon.ico")
+    except Exception:
+        pass
 
     profile = {
         "email": "",
@@ -1721,7 +1742,7 @@ async def main(page: ft.Page):
         acc = ACCOUNTS.get(author_email, {}) if author_email else {}
         uname = acc.get("username") or post.get("username") or "User"
         uloc = acc.get("location") or extract_location(post)
-        ubio = acc.get("bio") or "Component Locator member"
+        ubio = acc.get("bio") or "Compshare member"
         uav = lookup_author_avatar(post)
 
         user_posts = [
@@ -2661,7 +2682,7 @@ async def main(page: ft.Page):
 
         ua = (getattr(page, "client_user_agent", "") or "")
         is_old_apk = ("; wv)" in ua or "Version/4.0 Chrome/" in ua) and (
-            "ComponentLocatorAPK/1.4" not in ua
+            "ComponentLocatorAPK/1.4" not in ua and "CompshareAPK/" not in ua
         )
         old_apk_warning: list[ft.Control] = []
         if is_old_apk and os.path.exists(BUNDLED_APK_DST):
@@ -2674,19 +2695,19 @@ async def main(page: ft.Page):
                     content=ft.Column(
                         [
                             ft.Text(
-                                "Older APK detected — install v1.4 to enable Gallery Photo Upload:",
+                                "Older APK detected — install Compshare v1.5 to enable Gallery Photo Upload:",
                                 size=12,
                                 weight=ft.FontWeight.W_600,
                                 color=TEXT,
                             ),
                             ft.Button(
-                                content="Tap to Update Android App (v1.4 · 65 KB)",
+                                content="Tap to Update Compshare App (v1.5)",
                                 icon=ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
                                 bgcolor=ACCENT,
                                 color=ON_ACCENT,
                                 icon_color=ON_ACCENT,
                                 height=36,
-                                url=f"{PUBLIC_APP_URL}/component-locator.apk",
+                                url=f"{PUBLIC_APP_URL}/compshare.apk",
                             ),
                         ],
                         spacing=8,
@@ -3265,31 +3286,99 @@ async def main(page: ft.Page):
     refresh_header_identity()
     render_feed()
 
-    page.add(
-        ft.SafeArea(
+    main_shell = ft.SafeArea(
+        expand=True,
+        content=ft.Column(
+            [
+                build_header(
+                    on_search=on_search,
+                    on_profile=open_account_entry,
+                    search_ref=search_ref,
+                    avatar_holder=header_avatar_slot,
+                ),
+                feed,
+                build_nav(
+                    on_home=go_home,
+                    on_search=focus_search,
+                    on_create=open_create_post,
+                    on_notifications=open_notifications,
+                    on_profile=open_account_entry,
+                ),
+            ],
+            spacing=0,
             expand=True,
-            content=ft.Column(
-                [
-                    build_header(
-                        on_search=on_search,
-                        on_profile=open_account_entry,
-                        search_ref=search_ref,
-                        avatar_holder=header_avatar_slot,
-                    ),
-                    feed,
-                    build_nav(
-                        on_home=go_home,
-                        on_search=focus_search,
-                        on_create=open_create_post,
-                        on_notifications=open_notifications,
-                        on_profile=open_account_entry,
-                    ),
-                ],
-                spacing=0,
-                expand=True,
-            ),
+        ),
+    )
+
+    client_ua = getattr(page, "client_user_agent", "") or ""
+    show_flet_splash = "CompshareAPK/" not in client_ua
+    splash_fit = ft.BoxFit.CONTAIN if hasattr(ft, "BoxFit") else "contain"
+    splash_overlay = ft.Container(
+        expand=True,
+        bgcolor="#080B12",
+        alignment=CENTER,
+        opacity=1.0,
+        animate_opacity=350,
+        visible=show_flet_splash,
+        content=ft.Column(
+            [
+                ft.Image(
+                    src="/compshare_logo.png",
+                    width=136,
+                    height=136,
+                    fit=splash_fit,
+                    gapless_playback=True,
+                ),
+                ft.Container(height=8),
+                ft.Text(
+                    "COMPSHARE",
+                    size=28,
+                    weight=ft.FontWeight.W_800,
+                    color=TEXT,
+                ),
+                ft.Text(
+                    "by MOS technologies inc.",
+                    size=14,
+                    weight=ft.FontWeight.W_500,
+                    color=MUTED,
+                ),
+                ft.Container(height=20),
+                ft.ProgressRing(
+                    width=22,
+                    height=22,
+                    stroke_width=2.4,
+                    color=ACCENT,
+                ),
+            ],
+            spacing=4,
+            alignment=ft.MainAxisAlignment.CENTER,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+    )
+
+    page.add(
+        ft.Stack(
+            [main_shell, splash_overlay],
+            expand=True,
         )
     )
+
+    async def _dismiss_splash():
+        await asyncio.sleep(1.6)
+        splash_overlay.opacity = 0.0
+        try:
+            splash_overlay.update()
+        except Exception:
+            pass
+        await asyncio.sleep(0.38)
+        splash_overlay.visible = False
+        try:
+            splash_overlay.update()
+        except Exception:
+            pass
+
+    if show_flet_splash:
+        page.run_task(_dismiss_splash)
 
 
     try:

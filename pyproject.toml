@@ -1,11 +1,11 @@
 [project]
-name = "my-flet-app"
-version = "0.1.0"
-description = ""
+name = "compshare"
+version = "1.5.0"
+description = "COMPSHARE by MOS technologies inc."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
-    { name = "Flet developer", email = "you@example.com" }
+    { name = "MOS technologies inc.", email = "you@example.com" }
 ]
 dependencies = [
     "flet>=1.1.2"
@@ -27,17 +27,11 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.flet]
-org = "com.mycompany"
-product = "my-flet-app"
-company = "Flet"
-copyright = "Copyright (C) 2023-2026 by Flet"
-
-# src/assets/icon.png is the icon for every platform. Keep it transparent and
-# filling the whole canvas: web, Windows and Linux show it as-is, and Flet
-# shrinks it to the margin iOS, macOS and Android each mask away. This colour
-# is what sits behind it where transparency cannot survive - the iOS icon, the
-# macOS tile and the Android background layer. Defaults to white.
-# icon_background = "#ffffff"
+org = "com.mostechnologies"
+product = "Compshare"
+company = "MOS technologies inc."
+copyright = "Copyright (C) 2026 by MOS technologies inc."
+icon_background = "#080B12"
 
 [tool.flet.app]
 path = "src"
